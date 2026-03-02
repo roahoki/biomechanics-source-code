@@ -923,6 +923,46 @@ def process_eeg_multichannel(vals):
                         send_proc(f"/py/{ch_lower}/bands_raw", raw_fmt)
         except Exception as e:
             print(f"Error enviando OSC multicanal: {e}")
+        
+        # NUEVO: Enviar baselines por canal (periódicamente)
+        try:
+            for ch_name in EEG_CHANNELS:
+                ch_lower = ch_name.lower()
+                mu_vals = []
+                sigma_vals = []
+                min_vals = []
+                max_vals = []
+                
+                for band_name in ['delta', 'theta', 'alpha', 'beta', 'gamma']:
+                    baseline_data = baseline_eeg_values_per_channel[ch_name].get(band_name, {})
+                    mu_vals.append(baseline_data.get('mu', 1.0))
+                    sigma_vals.append(baseline_data.get('sigma', 1e-9))
+                    min_vals.append(baseline_data.get('min', 1.0))
+                    max_vals.append(baseline_data.get('max', 1.0))
+                
+                send_proc(f"/py/{ch_lower}/baseline_mu", mu_vals)
+                send_proc(f"/py/{ch_lower}/baseline_sd", sigma_vals)
+                send_proc(f"/py/{ch_lower}/baseline_min", min_vals)
+                send_proc(f"/py/{ch_lower}/baseline_max", max_vals)
+        except Exception as e:
+            if debug_mode:
+                print(f"Error enviando baselines periódicos multicanal: {e}")
+        
+        # NUEVO: Enviar bands_signed_env promedio por onda (1-5)
+        try:
+            bands_order = ['delta', 'theta', 'alpha', 'beta', 'gamma']
+            for idx, band_name in enumerate(bands_order, 1):
+                signed_env_values = []
+                for ch_name in EEG_CHANNELS:
+                    signed_val = bands_per_channel[ch_name][band_name].get('signed_env', 0.0)
+                    signed_env_values.append(signed_val)
+                
+                if len(signed_env_values) == len(EEG_CHANNELS):
+                    promedio_signed_env = sum(signed_env_values) / len(signed_env_values)
+                    send_proc(f"/py/bands_signed_env{idx}", promedio_signed_env)
+        except Exception as e:
+            if debug_mode:
+                print(f"Error enviando bands_signed_env por onda: {e}")
     
     # Baseline
     if not baseline_done:
@@ -1083,6 +1123,9 @@ def complete_baseline_phase():
                 print("\n✅ ¡Baseline EEG completado!")
             if len(baseline_mu_values) == 5:
                 send_proc("/py/baseline_mu", baseline_mu_values, force=True)
+        
+        # Llamar a close_baseline_eeg() para que envíe TODOS los baselines (por canal + por onda)
+        close_baseline_eeg()
         
         send_baseline_event("eeg", "end")
         baseline_eeg_start_sent = False
@@ -1423,72 +1466,104 @@ def serial_loop(): # ... (igual que v19) ...
 
 # --- Cerrar Baselines Secuencial ---
 def close_baseline_eeg():
-    """Termina fase EEG, comienza ACC"""
+    """Envía baselines completos (mu, sigma, min, max) ya calculados en complete_baseline_phase()"""
     if is_simulation: return
     global baseline_eeg_done, frames_left_acc, baseline_eeg_values
     
     sys.stdout.write("\n")  # Nueva línea para separar
-    baseline_mu_values = []
-    print("\n✨ Calculando baseline MU/SD...\n")
-    all_bands_valid = True
+    print("\n📤 Enviando Baselines a TouchDesigner...\n")
     
-    for n in bands:
-        arr = np.array(bands[n]['buf'])
-        if arr.size > 0:
-            mu_val = arr.mean()
-            sd_val = arr.std() if arr.size > 1 else 1e-9
-            min_val = float(np.min(arr))
-            max_val = float(np.max(arr))
-            bands[n]['mu'] = mu_val
-            bands[n]['sd'] = sd_val
-            # Guardar en variable global para CSV y TouchDesigner
-            baseline_eeg_values[n] = {'mu': mu_val, 'sigma': sd_val, 'min': min_val, 'max': max_val}
-            print(f"  ✓ {n:8s}: μ={mu_val:7.3f} σ={sd_val:7.3f} min={min_val:7.3f} max={max_val:7.3f} ({arr.size:4d} muestras)")
-        else:
-            print(f"  ⚠️ {n:8s}: SIN DATOS - usando valores por defecto")
-            bands[n]['mu'] = 1.0
-            bands[n]['sd'] = 1e-9
-            baseline_eeg_values[n] = {'mu': 1.0, 'sigma': 1e-9, 'min': 1.0, 'max': 1.0}
-            all_bands_valid = False
-        bands[n]['buf'] = []
-        baseline_mu_values.append(bands[n]['mu'])
+    # ===== CALCULAR PROMEDIOS DE 4 CANALES (si modo INDIVIDUAL) =====
+    if eeg_processing_mode == 'individual':
+        print("🧮 Calculando promedios de 4 canales para baseline general...")
+        for band_name in ['delta', 'theta', 'alpha', 'beta', 'gamma']:
+            mu_sum = 0.0
+            sigma_sum = 0.0
+            min_sum = 0.0
+            max_sum = 0.0
+            
+            for ch_name in EEG_CHANNELS:
+                baseline_data = baseline_eeg_values_per_channel[ch_name].get(band_name, {})
+                mu_sum += baseline_data.get('mu', 1.0)
+                sigma_sum += baseline_data.get('sigma', 1e-9)
+                min_sum += baseline_data.get('min', 1.0)
+                max_sum += baseline_data.get('max', 1.0)
+            
+            # Promediar entre 4 canales
+            baseline_eeg_values[band_name] = {
+                'mu': mu_sum / len(EEG_CHANNELS),
+                'sigma': sigma_sum / len(EEG_CHANNELS),
+                'min': min_sum / len(EEG_CHANNELS),
+                'max': max_sum / len(EEG_CHANNELS)
+            }
+        print(f"  ✓ Promedios calculados: mu_delta={baseline_eeg_values['delta']['mu']:.2f}, mu_alpha={baseline_eeg_values['alpha']['mu']:.2f}")
     
-    if all_bands_valid:
-        print("\n✅ ¡Baseline EEG COMPLETADO!")
-    else:
-        print("\n⚠️ Baseline EEG con valores por defecto - revisar conexión Muse")
-    
+    # ===== MODO PROMEDIO =====
     try:
-        if len(baseline_mu_values) == 5:
-            print(f"\n📤 Enviando baseline a Processing: {[f'{x:.2f}' for x in baseline_mu_values]}")
+        # Enviar baseline_mu promedio (array de 5 valores)
+        baseline_mu_values = [baseline_eeg_values[n].get('mu', 1.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+        if baseline_mu_values:
             send_proc("/py/baseline_mu", baseline_mu_values, force=True)
-            
-            # Enviar desviación estándar para cada banda
-            baseline_sigma_values = [baseline_eeg_values[n].get('sigma', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
-            send_proc("/py/baseline_sigma", baseline_sigma_values, force=True)
-            print(f"📤 Enviando sigma (desv. estándar): {[f'{x:.3f}' for x in baseline_sigma_values]}")
-            
-            # Enviar valores mínimos para cada banda
-            baseline_min_values = [baseline_eeg_values[n].get('min', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+            print(f"📤 /py/baseline_mu → {[f'{x:.2f}' for x in baseline_mu_values]}")
+        
+        # Enviar desviación estándar para cada banda
+        baseline_sigma_values = [baseline_eeg_values[n].get('sigma', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+        if baseline_sigma_values:
+            send_proc("/py/baseline_sd", baseline_sigma_values, force=True)
+            print(f"📤 /py/baseline_sd → {[f'{x:.3f}' for x in baseline_sigma_values]}")
+        
+        # Enviar valores mínimos para cada banda
+        baseline_min_values = [baseline_eeg_values[n].get('min', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+        if baseline_min_values:
             send_proc("/py/baseline_min", baseline_min_values, force=True)
-            print(f"📤 Enviando mínimos: {[f'{x:.3f}' for x in baseline_min_values]}")
-            
-            # Enviar valores máximos para cada banda
-            baseline_max_values = [baseline_eeg_values[n].get('max', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+            print(f"📤 /py/baseline_min → {[f'{x:.3f}' for x in baseline_min_values]}")
+        
+        # Enviar valores máximos para cada banda
+        baseline_max_values = [baseline_eeg_values[n].get('max', 0.0) for n in ['delta', 'theta', 'alpha', 'beta', 'gamma']]
+        if baseline_max_values:
             send_proc("/py/baseline_max", baseline_max_values, force=True)
-            print(f"📤 Enviando máximos: {[f'{x:.3f}' for x in baseline_max_values]}")
+            print(f"📤 /py/baseline_max → {[f'{x:.3f}' for x in baseline_max_values]}")
+        
+        # NUEVO: Enviar baselines por onda individual
+        bands_order = ['delta', 'theta', 'alpha', 'beta', 'gamma']
+        for idx, band_name in enumerate(bands_order, 1):
+            mu_val = baseline_eeg_values[band_name].get('mu', 0.0)
+            send_proc(f"/py/baseline_mu{idx}", mu_val, force=True)
+            
+            sigma_val = baseline_eeg_values[band_name].get('sigma', 0.0)
+            send_proc(f"/py/baseline_sd{idx}", sigma_val, force=True)
+        
+        print(f"📤 /py/baseline_mu1-5 y /py/baseline_sd1-5 → Enviados")
     except Exception as e:
-        print(f"Error enviando baseline estadísticas: {e}")
+        print(f"❌ Error enviando baseline promedio: {e}")
     
-    baseline_eeg_done = True
+    # ===== ENVÍO MODO INDIVIDUAL (por canal) =====
+    if eeg_processing_mode == 'individual':
+        print("\n📊 Enviando Baselines por Canal (INDIVIDUAL)...")
+        try:
+            for ch_name in EEG_CHANNELS:
+                ch_lower = ch_name.lower()
+                mu_vals = []
+                sigma_vals = []
+                min_vals = []
+                max_vals = []
+                
+                for band_name in ['delta', 'theta', 'alpha', 'beta', 'gamma']:
+                    baseline_data = baseline_eeg_values_per_channel[ch_name].get(band_name, {})
+                    mu_vals.append(baseline_data.get('mu', 1.0))
+                    sigma_vals.append(baseline_data.get('sigma', 1e-9))
+                    min_vals.append(baseline_data.get('min', 1.0))
+                    max_vals.append(baseline_data.get('max', 1.0))
+                
+                send_proc(f"/py/{ch_lower}/baseline_mu", mu_vals)
+                send_proc(f"/py/{ch_lower}/baseline_sd", sigma_vals)
+                send_proc(f"/py/{ch_lower}/baseline_min", min_vals)
+                send_proc(f"/py/{ch_lower}/baseline_max", max_vals)
+                print(f"  📤 {ch_lower.upper()}: mu={[f'{x:.2f}' for x in mu_vals]}, sd={[f'{x:.3f}' for x in sigma_vals]}")
+        except Exception as e:
+            print(f"❌ Error enviando baselines por canal: {e}")
     
-    # Si hay ACC, iniciar su baseline; si no, marcar como listo
-    if use_acc:
-        frames_left_acc_neutral = int(baseline_acc_neutral_duration / (STEP / SRATE))
-        print(f"\n🔄 Iniciando FASE 1: Posición Neutra ({baseline_acc_neutral_duration}s)...")
-        print("   ⚠️ MANTÉN TU CABEZA EN POSICIÓN NEUTRAL (sin movimiento)\n")
-    else:
-        print("✅ Baseline ACC (no seleccionado)")
+    print("\n✅ ¡Todos los baselines enviados!\n")
 
 def close_baseline_acc():
     """Termina fases ACC (neutral + movimiento), comienza operación"""
