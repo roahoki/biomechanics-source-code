@@ -1512,8 +1512,8 @@ if not is_simulation:
         print(f"[OSC] ✓ Mapeando /desdemuse/gyro → muse_gyro()")
         disp.map("/desdemuse/gyro", muse_gyro)
     if use_jaw:
-        print(f"[OSC] ✓ Mapeando /desdemuse/jaw → muse_jaw()")
-        disp.map("/desdemuse/jaw", muse_jaw)
+        print(f"[OSC] ✓ Mapeando /desdemuse/elements/jaw_clench → muse_jaw()")
+        disp.map("/desdemuse/elements/jaw_clench", muse_jaw)
 else:
     print(f"[OSC] Modo simulación - no se esperan datos reales")
 
