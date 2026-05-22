@@ -1,0 +1,24 @@
+#!/bin/bash
+# Lanzador de AYANAMI · biomechanics.cl
+
+AYANAMI_DIR="/Users/tomas/Documents/GitHub/biomechanics-source-code/Procesador-osc"
+PYTHON_BIN="/opt/miniconda3/bin/python"
+
+# Validaciones — si algo falla, mostrar diálogo nativo en vez de fallar en silencio.
+if [ ! -f "$AYANAMI_DIR/ayanami.py" ]; then
+    osascript -e "display dialog \"No encuentro ayanami.py en:\n$AYANAMI_DIR\n\nMueve el repo o edita el ejecutable dentro de AYANAMI.app/Contents/MacOS/AYANAMI\" buttons {\"OK\"} default button \"OK\" with title \"AYANAMI\" with icon stop"
+    exit 1
+fi
+
+if [ ! -x "$PYTHON_BIN" ]; then
+    osascript -e "display dialog \"No encuentro Python en:\n$PYTHON_BIN\n\nInstalá miniconda o editá el ejecutable dentro de AYANAMI.app/Contents/MacOS/AYANAMI\" buttons {\"OK\"} default button \"OK\" with title \"AYANAMI\" with icon stop"
+    exit 1
+fi
+
+# Abrir Terminal con AYANAMI corriendo
+osascript <<APPLESCRIPT
+tell application "Terminal"
+    activate
+    do script "cd '$AYANAMI_DIR' && '$PYTHON_BIN' ayanami.py"
+end tell
+APPLESCRIPT

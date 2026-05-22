@@ -91,40 +91,71 @@ EEG_CHANNEL_INDICES = {ch: idx for idx, ch in enumerate(EEG_CHANNELS)}
 is_simulation = False
 use_eeg = use_acc = use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
 baseline_duration_seconds = 10
+meditation_timer_minutes = 0   # 0 = sin límite; >0 = temporizador automático
 
 def show_main_menu():
     """Muestra el menú principal y procesa la selección del usuario."""
-    global is_simulation, use_eeg, use_acc, use_ppg, use_myo, use_temp_hum, use_plant1, use_plant2, use_dist, baseline_duration_seconds, in_menu, pause_outputs, save_data
+    global is_simulation, use_eeg, use_acc, use_ppg, use_jaw, use_myo, use_temp_hum, use_plant1, use_plant2, use_dist, baseline_duration_seconds, meditation_timer_minutes, eeg_processing_mode, in_menu, pause_outputs, save_data
     
     in_menu = False  # Salir del menú cuando se selecciona una opción
     pause_outputs = False  # Reanudar outputs
     
     print("\n=== SELECCIÓN DE FUENTE DE DATOS ===")
     print("0. Modo Simulador (Datos Falsos)")
-    print("1. Solo Sensor Cerebral (Muse)")
-    print("2. Salir")
-    choice = input("Selecciona una opción (0-2): ").strip()
+    print("1. Solo Sensor Cerebral (Muse) [avanzado]")
+    print("2. ⟳  Modo Meditación  (preset rápido — EEG + ACC + PPG + timer + auto-upload)")
+    print("3. Salir")
+    choice = input("Selecciona una opción (0-3): ").strip()
 
     is_simulation = (choice == '0')
-    use_eeg = use_acc = use_ppg = use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
+    use_eeg = use_acc = use_ppg = use_jaw = use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
     save_data = False
     baseline_duration_seconds = 10  # Default
+    meditation_timer_minutes = 0   # Default
 
     if is_simulation:
         print("\n--- MODO SIMULADOR ACTIVADO ---")
-        use_eeg = True; use_acc = True; use_ppg = False
+        use_eeg = True; use_acc = True; use_ppg = False; use_jaw = False
         use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
         save_data = False
+    elif choice == '2':
+        # ── MODO MEDITACIÓN: preset mínimo, graba y sube automáticamente ──
+        print("\n" + "="*60)
+        print("  MODO MEDITACIÓN")
+        print(f"  ► App Muse/MindMonitor → IP: {MY_LOCAL_IP} | Puerto: {OSC_PORT}")
+        print("="*60)
+        use_eeg = True; use_acc = True; use_ppg = True; use_jaw = False
+        use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
+        save_data = True
+        eeg_processing_mode = 'individual'
+        while True:
+            try:
+                b_str = input("⏱️  Duración del baseline en segundos (default=30): ").strip()
+                baseline_duration_seconds = int(b_str) if b_str else 30
+                if baseline_duration_seconds <= 0: print("⚠️ Debe ser > 0"); continue
+                if baseline_duration_seconds > 120: print("⚠️ Máximo recomendado 120s"); continue
+                break
+            except ValueError: print("⚠️ Ingresa un número")
+        while True:
+            try:
+                t_str = input("⏱️  Duración de la meditación en minutos (0=sin límite, default=20): ").strip()
+                meditation_timer_minutes = int(t_str) if t_str else 20
+                if meditation_timer_minutes < 0: print("⚠️ Debe ser >= 0"); continue
+                break
+            except ValueError: print("⚠️ Ingresa un número")
+        timer_msg = f"{meditation_timer_minutes} min" if meditation_timer_minutes > 0 else "sin límite"
+        print(f"\n✓ Modo Meditación: baseline={baseline_duration_seconds}s, timer={timer_msg}, auto-upload activado")
+        print("💡 Al completar el baseline sonará una señal — ese es tu momento para comenzar a meditar.")
     elif choice == '1':
         print("\n" + "="*50 + "\n    CONFIG OSC\n"+f"    ► App Muse -> IP: {MY_LOCAL_IP} | Puerto: {OSC_PORT}\n"+"="*50 + "\n")
         print("--- Config Sensor Cerebral ---")
         use_eeg = preguntar_bool("¿Ondas?")
         if use_eeg:
-            global eeg_processing_mode
             eeg_processing_mode = 'individual' if preguntar_bool("¿Procesar canales individuales?") else 'average'
             print(f"✓ Modo EEG: {eeg_processing_mode.upper()}")
         use_acc = preguntar_bool("¿Accel?")
         use_ppg = preguntar_bool("¿Heartbeat/PPG?")
+        use_jaw = preguntar_bool("¿Detección de mandíbula (jaw clench)?")
         save_data = preguntar_bool("¿Guardar datos?")
         use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
         if use_eeg:
@@ -137,7 +168,7 @@ def show_main_menu():
                     print(f"✓ Baseline: {baseline_duration_seconds}s")
                     break
                 except ValueError: print("⚠️ Ingresa un número válido")
-    elif choice == '2':
+    elif choice == '3':
         print("Saliendo."); return_to_menu(exit_app=True)
     else:
         print("Opción inválida."); show_main_menu()
@@ -160,9 +191,15 @@ def detect_serial_port():
 
 # --- Config Inicial Red (Solo si no es simulación) ---
 OSC_PORT = 5001; MY_LOCAL_IP = get_local_ip()
-# Prefijo OSC que se espera de Mind Monitor (configurable en la app: Settings → OSC Path prefix).
-# Cambia sólo esta constante si vuelves a renombrar el prefix en Mind Monitor.
-OSC_PREFIX = "/muse"
+# Prefijo OSC esperado de Mind Monitor.
+# OJO con la doble prefijación: Mind Monitor PREPENDE el valor configurado en
+# 'OSC Path prefix' a las rutas que el Muse ya envía con su propio /muse/...
+# Combinaciones reales validadas con sniffer:
+#   Mind Monitor prefix = ''       → topics llegan como  /muse/eeg, /muse/acc, ...
+#   Mind Monitor prefix = 'muse'   → topics llegan como  /muse/muse/eeg, /muse/muse/acc, ...
+#   Mind Monitor prefix = 'foo'    → topics llegan como  /foo/muse/eeg, ...
+# Configuración actual: Mind Monitor prefix = 'muse' → doble /muse/muse
+OSC_PREFIX = "/muse/muse"
 # ------------------------------------
 
 # --- Menú de Selección con Opción 0 ---
@@ -272,22 +309,16 @@ class DataRecorder:
             safe_print(f"Error iniciando DataRecorder: {e}")
             
     def _get_fieldnames(self):
-        """Retorna lista de campos para el CSV"""
-        fields = ['timestamp', 'time_sec']
-        
-        # EEG bands
-        if use_eeg:
-            for band in ['delta', 'theta', 'alpha', 'beta', 'gamma']:
-                fields.extend([f'{band}_rms', f'{band}_env', f'{band}_cc'])
-        
-        # Acelerómetro
-        if use_acc:
-            fields.extend(['acc_x', 'acc_y', 'acc_z', 'acc_x_dev', 'acc_y_dev', 'acc_z_dev'])
-        
-        # PPG
-        if use_ppg:
-            fields.extend(['ppg_bpm', 'ppg_cc'])
-        
+        """Retorna columnas compatibles con Mind Monitor para que la web pueda parsear el CSV."""
+        # Columnas base siempre presentes (Mind Monitor format)
+        fields = ['TimeStamp']
+        bands_order = ['Delta', 'Theta', 'Alpha', 'Beta', 'Gamma']
+        electrodes = ['TP9', 'AF7', 'AF8', 'TP10']
+        for b in bands_order:
+            for e in electrodes:
+                fields.append(f'{b}_{e}')
+        fields += ['Accelerometer_X', 'Accelerometer_Y', 'Accelerometer_Z']
+        fields += ['Heart_Rate', 'Elements']
         return fields
     
     def write_baseline_metadata(self):
@@ -326,45 +357,50 @@ class DataRecorder:
             safe_print(f"Error escribiendo baseline metadata: {e}")
     
     def write_data(self, elapsed_seconds):
-        """Escribe una fila de datos si pasó 1 segundo desde la última"""
+        """Escribe una fila Mind Monitor-compatible si pasó 1 segundo desde la última"""
         if self.file is None or self.writer is None:
             return
-        
+
         now = time.time()
         if self.last_write_time is None:
             self.last_write_time = now
-        
+
         # Solo escribir cada 1 segundo
         if now - self.last_write_time < 1.0:
             return
-        
+
         try:
-            row = {
-                'timestamp': self.datetime.now().isoformat(),
-                'time_sec': f"{elapsed_seconds:.1f}"
-            }
-            
-            # EEG
-            if use_eeg:
-                for band in ['delta', 'theta', 'alpha', 'beta', 'gamma']:
-                    row[f'{band}_rms'] = bands[band].get('rms', '')
-                    row[f'{band}_env'] = bands[band].get('env', '')
-                    row[f'{band}_cc'] = bands[band].get('cc', '')
-            
-            # ACC
-            if use_acc:
-                for axis in ['x', 'y', 'z']:
-                    row[f'acc_{axis}'] = acc.get(axis, '')
-                    # Calcular desviación actual
-                    baseline_val = acc_baseline.get(axis, 0)
-                    current_val = acc.get(axis, 0)
-                    row[f'acc_{axis}_dev'] = f"{current_val - baseline_val:.4f}"
-            
-            # PPG
-            if use_ppg:
-                row['ppg_bpm'] = ppg.get('bpm', '')
-                row['ppg_cc'] = ppg.get('cc', '')
-            
+            ts = self.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            row = {'TimeStamp': ts}
+
+            # EEG — mapear a columnas Delta_TP9, Delta_AF7, etc.
+            electrodes_map = {'TP9': 0, 'AF7': 1, 'AF8': 2, 'TP10': 3}
+            band_map = {'Delta': 'delta', 'Theta': 'theta', 'Alpha': 'alpha',
+                        'Beta': 'beta', 'Gamma': 'gamma'}
+            for band_label, band_key in band_map.items():
+                for elec, idx in electrodes_map.items():
+                    col = f'{band_label}_{elec}'
+                    if use_eeg:
+                        if eeg_processing_mode == 'individual':
+                            rms_val = bands_per_channel.get(elec, {}).get(band_key, {}).get('rms', '')
+                        else:
+                            rms_val = bands.get(band_key, {}).get('rms', '')
+                        row[col] = '' if (rms_val is None or (isinstance(rms_val, float) and math.isnan(rms_val))) else rms_val
+                    else:
+                        row[col] = ''
+
+            # Accelerometer
+            row['Accelerometer_X'] = acc.get('x', '') if use_acc else ''
+            row['Accelerometer_Y'] = acc.get('y', '') if use_acc else ''
+            row['Accelerometer_Z'] = acc.get('z', '') if use_acc else ''
+
+            # Heart rate from PPG
+            bpm_val = ppg.get('bpm', '') if use_ppg else ''
+            row['Heart_Rate'] = bpm_val if bpm_val else ''
+
+            # Elements (jaw clench event marker)
+            row['Elements'] = '/muse/elements/jaw_clench' if (use_jaw and jaw.get('clenched', 0)) else ''
+
             self.writer.writerow(row)
             self.file.flush()
             self.last_write_time = now
@@ -379,6 +415,95 @@ class DataRecorder:
                 safe_print(f"✅ Datos guardados: {self.filename}")
             except Exception as e:
                 safe_print(f"Error cerrando archivo: {e}")
+
+
+def play_sound(name='Glass'):
+    """Reproduce un sonido del sistema (macOS). name puede ser Glass, Blow, Ping, Hero, etc."""
+    import platform, subprocess
+    if platform.system() == 'Darwin':
+        sound_path = f'/System/Library/Sounds/{name}.aiff'
+        try:
+            subprocess.Popen(['afplay', sound_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass  # silencioso si afplay no existe
+
+
+def _load_ingest_credentials():
+    """Lee MEDITATION_INGEST_SECRET del .env.local del proyecto web.
+    Devuelve (secret, api_url) o (None, None) si no se pueden cargar."""
+    import re as _re
+    env_path = os.path.join(os.path.dirname(__file__), '..', '..', 'biomechanics-website', '.env.local')
+    env_path = os.path.normpath(env_path)
+    secret = None
+    try:
+        with open(env_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('MEDITATION_INGEST_SECRET'):
+                    m = _re.match(r'MEDITATION_INGEST_SECRET\s*=\s*["\']?([^"\']+)["\']?', line)
+                    if m:
+                        secret = m.group(1).strip()
+    except Exception:
+        pass
+    if not secret:
+        secret = os.environ.get('MEDITATION_INGEST_SECRET', '')
+    api_url = 'https://biomechanics.cl/api/meditation/ingest'
+    return (secret or None), api_url
+
+
+def upload_session_to_website(csv_filename):
+    """Sube el CSV de la sesión al portal biomechanics.cl automáticamente."""
+    if not csv_filename or not os.path.exists(csv_filename):
+        return
+    secret, api_url = _load_ingest_credentials()
+    if not secret:
+        print("⚠️  No se encontró MEDITATION_INGEST_SECRET — omitiendo auto-upload.")
+        print("   Puedes subir manualmente desde el admin de biomechanics.cl")
+        return
+
+    print(f"\n📤 Subiendo sesión a {api_url} ...")
+    try:
+        import urllib.request, urllib.parse
+        # Multipart form-data manual (sin requests externo)
+        boundary = '----AyanamiUpload'
+        with open(csv_filename, 'rb') as fobj:
+            file_bytes = fobj.read()
+
+        basename = os.path.basename(csv_filename)
+        body_parts = []
+        # file field
+        body_parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{basename}"\r\nContent-Type: text/csv\r\n\r\n'.encode()
+            + file_bytes + b'\r\n'
+        )
+        # source field
+        body_parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="source"\r\n\r\nayanami\r\n'.encode()
+        )
+        # notes field
+        body_parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="notes"\r\n\r\nAuto-upload via AYANAMI\r\n'.encode()
+        )
+        body_parts.append(f'--{boundary}--\r\n'.encode())
+        body = b''.join(body_parts)
+
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            method='POST',
+            headers={
+                'Authorization': f'Bearer {secret}',
+                'Content-Type': f'multipart/form-data; boundary={boundary}',
+                'Content-Length': str(len(body)),
+            }
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp_body = resp.read().decode('utf-8', errors='replace')
+            print(f"✅ Sesión subida correctamente (HTTP {resp.status}): {resp_body[:120]}")
+    except Exception as e:
+        print(f"❌ Error al subir sesión: {e}")
+        print(f"   El archivo CSV se guardó localmente en: {csv_filename}")
+        print("   Puedes subirlo manualmente desde /admin/meditation en tu web.")
 
 
 def trigger_recalibration():
@@ -848,10 +973,11 @@ def line_post():
 # --- Handlers y Parse (Solo modo real) ---
 def muse_eeg(_, *vals):
     """Handler EEG - Soporta modo promedio y multicanal (4 canales)
-    Muse envía mensajes con:
-    - 1 valor: modo promedio
-    - 4 valores: [TP9, AF7, AF8, TP10]
-    - 6 valores: [TP9, AF7, AF8, TP10, AUX_LEFT, AUX_RIGHT] - formato Muse 2
+    Formatos observados de Mind Monitor / Muse:
+    - 4 valores: [TP9, AF7, AF8, TP10]                                  (Muse Original)
+    - 5 valores: [TP9, AF7, AF8, TP10, AUX_RIGHT]                       (Muse 2, confirmado vía sniffer)
+    - 6 valores: [TP9, AF7, AF8, TP10, AUX_LEFT, AUX_RIGHT]             (algunos firmwares Muse 2)
+    El procesamiento siempre usa los primeros 4 canales — AUX_* es ruido si no hay electrodo conectado.
     """
     if not use_eeg or is_simulation: return
     global frames_left, baseline_done, baseline_eeg_done
@@ -865,14 +991,16 @@ def muse_eeg(_, *vals):
         return
     
     # Detectar si tenemos datos multicanal: 4, 5 o 6 valores
-    # Mind Monitor puede agregar un valor extra de estado/auxiliar según la versión.
+    # Mind Monitor puede agregar AUX al final según firmware/versión.
     if (len(vals) in (4, 5, 6)) and eeg_processing_mode == 'individual':
-        # Procesar multicanal: usar los primeros 4 valores (canales principales)
+        # Procesar multicanal: solo los primeros 4 valores (canales EEG reales)
         process_eeg_multichannel(vals[:4])  # TP9, AF7, AF8, TP10
     
-    # Siempre procesar también el promedio (compatible con v24)
-    # para evitar duplicar lógica y permitir envío de datos en todos los modos
-    valid_vals = [v for v in vals if not (v is None or (isinstance(v, float) and math.isnan(v)))]
+    # Siempre procesar también el promedio (compatible con v24).
+    # CRÍTICO: Slicear a primeros 4 ANTES de promediar — sin esto, los valores AUX_*
+    # (ruido cuando no hay electrodo conectado) contaminan el promedio.
+    eeg_only = vals[:4] if len(vals) >= 4 else vals
+    valid_vals = [v for v in eeg_only if not (v is None or (isinstance(v, float) and math.isnan(v)))]
     if not valid_vals:
         if baseline_done:
             print(f"[EEG] ⚠️ Todos los valores son NaN")
@@ -1297,15 +1425,25 @@ def muse_acc(_, x, y, z):
     
     # FASE C: OPERACIÓN NORMAL - Medir desviación respecto a baseline
     else:
+        deviations = {}
         for a in acc:
             baseline_val = acc_baseline.get(a, 0.0)
             deviation = acc[a] - baseline_val
+            deviations[a] = deviation
             v = scale(abs(deviation), 0, 0.5)  # Rango de movimiento típico
             set_cc('acc'+a, v)
             try:
                 send_proc(f"/py/acc_{a}_deviation", float(deviation))
             except Exception:
                 pass
+        
+        # Realtime → biomechanics.cl/live (publicar desviación ACC para el tilt orbital)
+        if publisher:
+            publisher.update_acc_deviation(
+                dx=deviations.get('x', 0.0),
+                dy=deviations.get('y', 0.0),
+                dz=deviations.get('z', 0.0),
+            )
         # Nota: refresh() no se llama desde handlers OSC para evitar threading issues
 
 
@@ -1958,6 +2096,8 @@ try:
         # Inicializar grabador de datos si está habilitado
         data_recorder = None
         baseline_metadata_written = False  # Guard para escribir metadatos solo una vez
+        baseline_sound_played = False      # Guard para sonar solo una vez al terminar baseline
+        meditation_start_time = None       # Se fija cuando el baseline termina
         if save_data:
             data_recorder = DataRecorder()
             data_recorder.start()
@@ -1973,7 +2113,36 @@ try:
                 if data_recorder and baseline_done and not baseline_metadata_written:
                     data_recorder.write_baseline_metadata()
                     baseline_metadata_written = True
-                
+
+                # Sonido y aviso cuando el baseline termina (una sola vez)
+                if baseline_done and not baseline_sound_played:
+                    baseline_sound_played = True
+                    meditation_start_time = time.time()
+                    play_sound('Glass')
+                    safe_print("\n" + "="*60)
+                    safe_print("  ✨ BASELINE COMPLETO — COMIENZA A MEDITAR")
+                    if meditation_timer_minutes > 0:
+                        safe_print(f"  ⏱  Temporizador: {meditation_timer_minutes} min → sonará al terminar")
+                    safe_print("="*60 + "\n")
+
+                # Temporizador de meditación
+                if (meditation_timer_minutes > 0
+                        and baseline_sound_played
+                        and meditation_start_time is not None
+                        and (time.time() - meditation_start_time) >= meditation_timer_minutes * 60):
+                    safe_print("\n" + "="*60)
+                    safe_print("  🔔 TIEMPO DE MEDITACIÓN COMPLETADO")
+                    safe_print(f"  Duración: {meditation_timer_minutes} minutos")
+                    safe_print("="*60 + "\n")
+                    play_sound('Hero')
+                    import threading as _th
+                    def _delayed_second_sound():
+                        time.sleep(2)
+                        play_sound('Hero')
+                    _th.Thread(target=_delayed_second_sound, daemon=True).start()
+                    main_loop_running = False
+                    break
+
                 # Grabar datos si está habilitado y baseline está completo
                 if data_recorder and baseline_done:
                     elapsed = time.time() - baseline_time
@@ -2018,23 +2187,23 @@ finally:
     # Cerrar grabador de datos si está activo
     if 'data_recorder' in locals() and data_recorder is not None:
         data_recorder.close()
+        # Auto-upload al portal si estamos en Modo Meditación o save_data estaba activado
+        if save_data and data_recorder.filename:
+            upload_session_to_website(data_recorder.filename)
     
     time.sleep(0.1)
     
-    # Cerrar servidor OSC con timeout
+    # Cerrar servidor OSC
+    # Nota: NO llamar server.shutdown() porque está diseñado para usarse junto a
+    # serve_forever() (espera el evento __is_shut_down que solo se setea ahí).
+    # Nosotros usamos handle_request() en bucle, así que server_close() basta
+    # para liberar el socket UDP.
     if server is not None:
         print("Cerrando servidor OSC...")
         try:
-            # server.shutdown() puede bloquear; usar timeout
-            server.timeout = 0.01
-            server.shutdown()
             server.server_close()
             print("  ✓ Servidor OSC cerrado")
         except Exception as e:
-            try:
-                server.server_close()
-            except:
-                pass
             print(f"  ⚠️ Error al cerrar OSC (ignorado): {e}")
     
     # Dar tiempo a hilos daemon para limpiarse

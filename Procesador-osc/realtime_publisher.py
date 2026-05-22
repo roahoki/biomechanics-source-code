@@ -62,6 +62,11 @@ class RealtimePublisher:
             'z_beta':  0.0,
             'z_gamma': 0.0,
             'bpm':     None,
+            # Desviación de acelerómetro respecto a posición neutra del baseline
+            # — usado por el cliente para inclinar el plano orbital cuando el usuario mueve la cabeza.
+            'acc_dx':  0.0,
+            'acc_dy':  0.0,
+            'acc_dz':  0.0,
         }
         self._lock = threading.Lock()
 
@@ -105,6 +110,15 @@ class RealtimePublisher:
         """Actualiza heart rate. None = sin lectura aún."""
         with self._lock:
             self._state['bpm'] = float(bpm) if bpm is not None else None
+
+    def update_acc_deviation(self, dx=None, dy=None, dz=None):
+        """Actualiza la desviación del acelerómetro respecto al baseline neutro.
+        El cliente usa esto para inclinar el plano orbital cuando el usuario mueve la cabeza.
+        Cualquier parámetro None se ignora."""
+        with self._lock:
+            if dx is not None: self._state['acc_dx'] = float(dx)
+            if dy is not None: self._state['acc_dy'] = float(dy)
+            if dz is not None: self._state['acc_dz'] = float(dz)
 
     def send_event(self, event_type):
         """Encola un evento discreto: 'blink', 'jaw_clench', etc.
