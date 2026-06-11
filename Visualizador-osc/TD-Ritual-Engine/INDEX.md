@@ -53,6 +53,19 @@
   → Ejecutar desde Textport de TD para construir red automáticamente
   → ⚠️ Puede requerir ajustes según versión de TD
 
+- **[AUDIO_MQTT_BRIDGE_TOUCHDESIGNER.md](AUDIO_MQTT_BRIDGE_TOUCHDESIGNER.md)** 🔊  
+  *Bridge de audio de mesa -> MQTT -> ESP32 pilares*  
+  → Setup rapido para publicar `rms/low/mid/high/onset`
+  → Incluye script callbacks para `CHOP Execute DAT`
+
+- **[scripts/td_audio_mqtt_publish_callbacks.py](scripts/td_audio_mqtt_publish_callbacks.py)** 📡  
+  *Script listo para pegar en TouchDesigner*  
+  → Publica features de audio a topics MQTT de luces
+
+- **[scripts/td_komplete_kontrol_sensitivity_callbacks.py](scripts/td_komplete_kontrol_sensitivity_callbacks.py)** 🎚️  
+  *Script para Komplete Kontrol MK32*  
+  → Controla sensibilidad low/mid/high desde perillas MIDI
+
 ### Shaders
 
 - **[shaders/ritual_shader.glsl](shaders/ritual_shader.glsl)** 🎨  
@@ -80,6 +93,9 @@ TD-Ritual-Engine/
 │
 └── 🧬 CÓDIGO
     ├── RITUAL_ENGINE_BUILDER.py ...... Constructor automatizado
+  ├── AUDIO_MQTT_BRIDGE_TOUCHDESIGNER.md
+  ├── scripts/
+  │   └── td_audio_mqtt_publish_callbacks.py
     └── shaders/
         └── ritual_shader.glsl ........ Shader principal GLSL
 ```
