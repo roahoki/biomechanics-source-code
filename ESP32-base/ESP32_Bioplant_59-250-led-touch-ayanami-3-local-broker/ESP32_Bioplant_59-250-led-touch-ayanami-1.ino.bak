@@ -1,0 +1,238 @@
+#include <WiFi.h>
+#include <MQTT.h>
+#include "DHT.h"
+#include <Adafruit_NeoPixel.h>
+#include <math.h>
+
+// ─── Credenciales ─────────────────────────────────────────────────────────────
+const char ssid[]           = "Depto 701";
+const char pass[]           = "Dperalta92";
+const char mqtt_client_id[] = "ESP32_Bioplant";
+const char mqtt_user[]      = "biomechanics-home";
+const char mqtt_pass[]      = "du8bKKeWl3mLh3pZ";
+
+// ─── Sensores y Actuadores ────────────────────────────────────────────────────
+// 1. AM2301A — temperatura y humedad
+#define DHTPIN  4
+#define DHTTYPE DHT21
+DHT dht(DHTPIN, DHTTYPE);
+
+// 2. Parche ECG en hoja 
+const int touchPin = 15;
+
+// 3. Tira LED WS2812B
+#define LED_PIN    14  
+#define NUM_LEDS   300  // Ajusta esto según cuántos LEDs quieras prender
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+float       touchEMA        = 400.0f;   
+const float EMA_ALPHA       = 0.001f;   
+const float TOUCH_RATIO     = 1.30f;    
+
+// ─── Intervalos ───────────────────────────────────────────────────────────────
+#define INTERVAL_AIRE  60000   
+#define INTERVAL_RAW    1000   
+#define INTERVAL_LEDS     30   // Refresco visual (33 fps aprox)
+
+// ─── Topics MQTT ──────────────────────────────────────────────────────────────
+#define T_TEMPERATURA "/casa/taller/ambiente/temperatura"
+#define T_HUMEDAD     "/casa/taller/ambiente/humedad"
+#define T_BASELINE    "/casa/taller/plantas/monstera/interaccion/baseline"
+#define T_ESTADO      "/casa/taller/plantas/monstera/interaccion/estado"
+#define T_RAW         "/casa/taller/plantas/monstera/interaccion/raw"
+
+// Topics de control cerebral publicados por AYANAMI
+#define T_BRAIN_LEVEL    "/casa/taller/brain/led/level"
+#define T_BRAIN_CALM     "/casa/taller/brain/led/calm"
+#define T_BRAIN_PULSE_HZ "/casa/taller/brain/led/pulse_hz"
+#define T_BRAIN_MODE     "/casa/taller/brain/led/mode"
+
+// ─── Estado interno ───────────────────────────────────────────────────────────
+WiFiClient net;
+MQTTClient client;
+
+bool          lastTouchedState = false;
+unsigned long lastAireMillis   = 0;
+unsigned long lastRawMillis    = 0;
+unsigned long lastLedMillis    = 0;
+
+uint8_t pulseBrightness = 0;
+bool    pulseUp         = true;
+
+uint8_t brainLedLevel = 90;
+float   brainCalm     = 0.5f;
+float   brainPulseHz  = 0.25f;
+String  brainMode     = "UMBRAL";
+unsigned long lastBrainMsgMillis  = 0;
+unsigned long lastReconnectMillis = 0;
+float pulsePhase = 0.0f;
+
+void messageReceived(String &topic, String &payload) {
+  payload.trim();
+
+  if (topic == T_BRAIN_LEVEL) {
+    brainLedLevel = (uint8_t)constrain(payload.toInt(), 0, 255);
+  } else if (topic == T_BRAIN_CALM) {
+    brainCalm = constrain(payload.toFloat(), 0.0f, 1.0f);
+  } else if (topic == T_BRAIN_PULSE_HZ) {
+    brainPulseHz = constrain(payload.toFloat(), 0.05f, 1.50f);
+  } else if (topic == T_BRAIN_MODE) {
+    brainMode = payload;
+    brainMode.toUpperCase();
+  }
+
+  lastBrainMsgMillis = millis();
+}
+
+void subscribeBrainTopics() {
+  client.subscribe(T_BRAIN_LEVEL);
+  client.subscribe(T_BRAIN_CALM);
+  client.subscribe(T_BRAIN_PULSE_HZ);
+  client.subscribe(T_BRAIN_MODE);
+  Serial.println("[MQTT] Suscrito a topics brain-led de AYANAMI");
+}
+
+void connectBlocking() {
+  Serial.print("Conectando WiFi...");
+  while (WiFi.status() != WL_CONNECTED) { Serial.print("."); delay(500); }
+  Serial.println("\n¡WiFi OK!");
+
+  Serial.print("Conectando Shiftr...");
+  while (!client.connect(mqtt_client_id, mqtt_user, mqtt_pass)) {
+    Serial.print("."); delay(1000);
+  }
+  Serial.println("\n¡Shiftr OK!");
+  subscribeBrainTopics();
+}
+
+// Reconexión no bloqueante: intenta reconectar cada 5s sin frenar el loop.
+void ensureConnected() {
+  if (client.connected()) return;
+
+  unsigned long now = millis();
+  if (now - lastReconnectMillis < 5000) return;
+  lastReconnectMillis = now;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WiFi] Sin conexión, reintentando...");
+    return;
+  }
+
+  Serial.print("[MQTT] Reconectando Shiftr...");
+  if (client.connect(mqtt_client_id, mqtt_user, mqtt_pass)) {
+    Serial.println(" OK");
+    subscribeBrainTopics();
+  } else {
+    Serial.println(" fallo, próximo intento en 5s");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+
+  dht.begin();
+
+  // Iniciar LEDs
+  strip.begin();
+  strip.setBrightness(60); 
+  strip.show();
+
+  WiFi.begin(ssid, pass);
+  client.begin("biomechanics-home.cloud.shiftr.io", net);
+  client.onMessage(messageReceived);
+  connect();
+}
+
+void loop() {
+  client.loop();
+  delay(10);
+  if (!client.connected()) connect();
+
+  unsigned long now = millis();
+
+  // ── 1. LECTURA CAPACITIVA ───────────────────────────────────────────────────
+  int   rawTouch = touchRead(touchPin);
+  bool  isTouched = (rawTouch > touchEMA * TOUCH_RATIO);
+
+  if (!isTouched) {
+    touchEMA = EMA_ALPHA * rawTouch + (1.0f - EMA_ALPHA) * touchEMA;
+  }
+
+  if (isTouched != lastTouchedState) {
+    lastTouchedState = isTouched;
+    client.publish(T_ESTADO, isTouched ? "TOCADO" : "LIBRE");
+    Serial.printf("[TOUCH] → %s  (raw=%d  ema=%.1f  umbral=%.1f)\n",
+                  isTouched ? "TOCADO" : "LIBRE", rawTouch, touchEMA, touchEMA * TOUCH_RATIO);
+  }
+
+  // ── 2. ANIMACIÓN DE LUCES (No bloqueante) ───────────────────────────────────
+  // ── 2. ANIMACIÓN DE LUCES (Ajustada al rango: 60 a 249) ───────────────────
+  if (now - lastLedMillis > INTERVAL_LEDS) {
+    lastLedMillis = now;
+
+    // Primero, apagamos los LEDs que no queremos que se iluminen (los extremos)
+    for (int i = 0; i < 60; i++) strip.setPixelColor(i, strip.Color(0, 0, 0));
+    for (int i = 250; i < strip.numPixels(); i++) strip.setPixelColor(i, strip.Color(0, 0, 0));
+
+    if (isTouched) {
+      // Reacción solo en el rango [60 - 249]
+      uint8_t touchBoost = max((int)brainLedLevel, 150);
+      for (int i = 60; i < 250; i++) {
+        strip.setPixelColor(i, strip.Color(0, touchBoost, 255));
+      }
+    } else {
+      // Modo basal reactivo al estado cerebral recibido por MQTT.
+      bool brainSignalFresh = (now - lastBrainMsgMillis) < 10000;
+      uint8_t targetLevel = brainSignalFresh ? brainLedLevel : 80;
+
+      pulsePhase += 2.0f * PI * brainPulseHz * (INTERVAL_LEDS / 1000.0f);
+      if (pulsePhase > 2.0f * PI) pulsePhase -= 2.0f * PI;
+      float pulseWave = 0.5f + 0.5f * sinf(pulsePhase);
+
+      uint8_t dynamicLevel = (uint8_t)constrain((int)(targetLevel * (0.25f + 0.75f * pulseWave)), 8, 255);
+      uint8_t r = 30, g = 90, b = 140; // default (UMBRAL)
+
+      if (brainMode == "TENSION") {
+        r = 255; g = 55; b = 15;
+      } else if (brainMode == "INMERSION") {
+        r = 20; g = 185; b = 135;
+      } else if (brainMode == "VOID") {
+        r = 52; g = 32; b = 150;
+      }
+
+      float calmBoost = 0.65f + 0.35f * brainCalm;
+      r = (uint8_t)constrain((int)(r * calmBoost * (dynamicLevel / 255.0f)), 0, 255);
+      g = (uint8_t)constrain((int)(g * calmBoost * (dynamicLevel / 255.0f)), 0, 255);
+      b = (uint8_t)constrain((int)(b * calmBoost * (dynamicLevel / 255.0f)), 0, 255);
+
+      for (int i = 60; i < 250; i++) {
+        strip.setPixelColor(i, strip.Color(r, g, b));
+      }
+    }
+    strip.show();
+  }
+
+  // ── 3. ENVÍO RAW (MQTT) + PRINT SERIAL ──────────────────────────────────────
+  if (now - lastRawMillis > INTERVAL_RAW) {
+    lastRawMillis = now;
+    float ratio = (float)rawTouch / touchEMA;
+    client.publish(T_RAW, String(ratio, 2));
+    Serial.printf("[RAW]   raw=%d  ema=%.1f  ratio=%.2f%s\n",
+                  rawTouch, touchEMA, ratio, isTouched ? "  ← TOCADO" : "");
+  }
+
+  // ── 4. SENSORES AMBIENTALES + PRINT SERIAL ──────────────────────────────────
+  if (now - lastAireMillis > INTERVAL_AIRE) {
+    lastAireMillis = now;
+    client.publish(T_BASELINE, String(touchEMA, 1));
+    Serial.printf("[BASE]  ema=%.1f\n", touchEMA);
+
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (!isnan(t)) { client.publish(T_TEMPERATURA, String(t, 1)); }
+    if (!isnan(h)) { client.publish(T_HUMEDAD,     String(h, 1)); }
+    Serial.printf("[AIRE]  Temp: %.1f°C  Hum: %.1f%%\n", t, h);
+  }
+}

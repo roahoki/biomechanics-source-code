@@ -18,6 +18,13 @@
 # 4) Conecta estos canales a los parámetros del análisis audio.
 
 CONTROL_OP_NAME = 'midi_audio_sensitivity'
+MQTT_OP_NAME = 'mqttclient_audio'
+
+TOPICS_COLOR = {
+    'hue': '/casa/taller/lights/color/hue',
+    'sat': '/casa/taller/lights/color/sat',
+    'val': '/casa/taller/lights/color/val',
+}
 
 # Ajusta estos nombres a lo que realmente entregue tu Komplete Kontrol.
 # La forma más común es ch1ccXX (CC MIDI).
@@ -25,6 +32,12 @@ KNOB_MAP = {
     'ch1cc14': 'low_sens',
     'ch1cc15': 'mid_sens',
     'ch1cc16': 'high_sens',
+}
+
+COLOR_KNOB_MAP = {
+    'ch1cc17': 'hue',
+    'ch1cc18': 'sat',
+    'ch1cc19': 'val',
 }
 
 DEFAULT_VALUES = {
@@ -57,6 +70,10 @@ def _control_op():
     return op(CONTROL_OP_NAME)
 
 
+def _mqtt_op():
+    return op(MQTT_OP_NAME)
+
+
 def _set_channel_value(channel_name, value):
     ctrl = _control_op()
     if ctrl is None:
@@ -81,6 +98,16 @@ def _seed_defaults():
         _set_channel_value(channel_name, default_value)
 
 
+def _publish_color(name, value):
+    mqtt = _mqtt_op()
+    if mqtt is None:
+        return
+    topic = TOPICS_COLOR.get(name)
+    if topic is None:
+        return
+    mqtt.publish(topic, '{:.4f}'.format(_clamp01(value)).encode('utf-8'))
+
+
 def onOffToOn(channel, sampleIndex, val, prev):
     return
 
@@ -99,10 +126,6 @@ def whileOff(channel, sampleIndex, val, prev):
 
 def onValueChange(channel, sampleIndex, val, prev):
     ch_name = channel.name
-    if ch_name not in KNOB_MAP:
-        return
-
-    control_name = KNOB_MAP[ch_name]
     now = _now_ms()
     last = _last_publish_ms.get(ch_name, 0)
     if (now - last) < RATE_LIMIT_MS:
@@ -110,7 +133,15 @@ def onValueChange(channel, sampleIndex, val, prev):
 
     _last_publish_ms[ch_name] = now
     normalized = _clamp01(val / 127.0)
-    _set_channel_value(control_name, normalized)
+
+    if ch_name in KNOB_MAP:
+        control_name = KNOB_MAP[ch_name]
+        _set_channel_value(control_name, normalized)
+        return
+
+    if ch_name in COLOR_KNOB_MAP:
+        color_name = COLOR_KNOB_MAP[ch_name]
+        _publish_color(color_name, normalized)
     return
 
 

@@ -1,0 +1,320 @@
+#include <WiFi.h>
+#include <MQTT.h>
+#include "DHT.h"
+#include <Adafruit_NeoPixel.h>
+#include <math.h>
+
+// ─── Credenciales ─────────────────────────────────────────────────────────────
+const char ssid[]           = "Depto 701";
+const char pass[]           = "Dperalta92";
+const char mqtt_client_id[] = "ESP32_Bioplant";
+const char mqtt_user[]      = "biomechanics-home";
+const char mqtt_pass[]      = "du8bKKeWl3mLh3pZ";
+
+// ─── Sensores y Actuadores ────────────────────────────────────────────────────
+// 1. AM2301A — temperatura y humedad
+#define DHTPIN  4
+#define DHTTYPE DHT21
+DHT dht(DHTPIN, DHTTYPE);
+
+// 2. Parche ECG en hoja 
+const int touchPin = 15;
+
+// 3. Tira LED WS2812B
+#define LED_PIN    14  
+#define NUM_LEDS   300  // Ajusta esto según cuántos LEDs quieras prender
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+float       touchEMA        = 400.0f;   
+const float EMA_ALPHA       = 0.001f;   
+const float TOUCH_RATIO     = 1.30f;    
+
+// ─── Intervalos ───────────────────────────────────────────────────────────────
+#define INTERVAL_AIRE  60000   
+#define INTERVAL_RAW    1000   
+#define INTERVAL_LEDS     30   // Refresco visual (33 fps aprox)
+
+// ─── Topics MQTT ──────────────────────────────────────────────────────────────
+#define T_TEMPERATURA "/casa/taller/ambiente/temperatura"
+#define T_HUMEDAD     "/casa/taller/ambiente/humedad"
+#define T_BASELINE    "/casa/taller/plantas/monstera/interaccion/baseline"
+#define T_ESTADO      "/casa/taller/plantas/monstera/interaccion/estado"
+#define T_RAW         "/casa/taller/plantas/monstera/interaccion/raw"
+
+// Topics de control cerebral publicados por AYANAMI
+#define T_BRAIN_LEVEL    "/casa/taller/brain/led/level"
+#define T_BRAIN_CALM     "/casa/taller/brain/led/calm"
+#define T_BRAIN_PULSE_HZ "/casa/taller/brain/led/pulse_hz"
+#define T_BRAIN_MODE     "/casa/taller/brain/led/mode"
+#define T_BRAIN_DELTA    "/casa/taller/brain/led/bands/delta"
+#define T_BRAIN_THETA    "/casa/taller/brain/led/bands/theta"
+#define T_BRAIN_ALPHA    "/casa/taller/brain/led/bands/alpha"
+#define T_BRAIN_BETA     "/casa/taller/brain/led/bands/beta"
+#define T_BRAIN_GAMMA    "/casa/taller/brain/led/bands/gamma"
+#define T_BASE_ACTIVE    "/casa/taller/brain/led/baseline/active"
+#define T_BASE_PROGRESS  "/casa/taller/brain/led/baseline/progress"
+#define T_BASE_DURATION  "/casa/taller/brain/led/baseline/duration_sec"
+#define T_BASE_PHASE     "/casa/taller/brain/led/baseline/phase"
+
+#define ACTIVE_START 60
+#define ACTIVE_END   249
+#define ACTIVE_COUNT (ACTIVE_END - ACTIVE_START + 1)
+
+// ─── Estado interno ───────────────────────────────────────────────────────────
+WiFiClient net;
+MQTTClient client;
+
+bool          lastTouchedState = false;
+unsigned long lastAireMillis   = 0;
+unsigned long lastRawMillis    = 0;
+unsigned long lastLedMillis    = 0;
+
+uint8_t pulseBrightness = 0;
+bool    pulseUp         = true;
+
+uint8_t brainLedLevel = 90;
+float   brainCalm     = 0.5f;
+float   brainPulseHz  = 0.25f;
+String  brainMode     = "UMBRAL";
+unsigned long lastBrainMsgMillis = 0;
+float pulsePhase = 0.0f;
+float bandDelta = 0.1f;
+float bandTheta = 0.1f;
+float bandAlpha = 0.1f;
+float bandBeta  = 0.1f;
+float bandGamma = 0.1f;
+bool baselineActive = false;
+float baselineProgress = 0.0f;
+float baselineDurationSec = 30.0f;
+String baselinePhase = "eeg";
+float orbAngles[5] = { 0.0f, 1.2f, 2.5f, 3.8f, 5.1f };
+const float orbSpeeds[5] = { 0.15f, 0.22f, 0.30f, 0.40f, 0.55f };
+
+const uint8_t ORB_COLORS[5][3] = {
+  {123,  45,  38}, // delta
+  { 75,  55, 137}, // theta
+  { 63, 166, 124}, // alpha
+  {216, 154,  42}, // beta
+  {232, 215, 168}, // gamma
+};
+
+float circularDistance(float a, float b, float len) {
+  float d = fabsf(a - b);
+  return fminf(d, len - d);
+}
+
+void messageReceived(String &topic, String &payload) {
+  payload.trim();
+
+  if (topic == T_BRAIN_LEVEL) {
+    brainLedLevel = (uint8_t)constrain(payload.toInt(), 0, 255);
+  } else if (topic == T_BRAIN_CALM) {
+    brainCalm = constrain(payload.toFloat(), 0.0f, 1.0f);
+  } else if (topic == T_BRAIN_PULSE_HZ) {
+    brainPulseHz = constrain(payload.toFloat(), 0.05f, 1.50f);
+  } else if (topic == T_BRAIN_MODE) {
+    brainMode = payload;
+    brainMode.toUpperCase();
+  } else if (topic == T_BRAIN_DELTA) {
+    bandDelta = fmaxf(0.0f, payload.toFloat());
+  } else if (topic == T_BRAIN_THETA) {
+    bandTheta = fmaxf(0.0f, payload.toFloat());
+  } else if (topic == T_BRAIN_ALPHA) {
+    bandAlpha = fmaxf(0.0f, payload.toFloat());
+  } else if (topic == T_BRAIN_BETA) {
+    bandBeta = fmaxf(0.0f, payload.toFloat());
+  } else if (topic == T_BRAIN_GAMMA) {
+    bandGamma = fmaxf(0.0f, payload.toFloat());
+  } else if (topic == T_BASE_ACTIVE) {
+    baselineActive = (payload.toInt() > 0);
+    if (!baselineActive) baselineProgress = 100.0f;
+  } else if (topic == T_BASE_PROGRESS) {
+    baselineProgress = constrain(payload.toFloat(), 0.0f, 100.0f);
+  } else if (topic == T_BASE_DURATION) {
+    baselineDurationSec = fmaxf(1.0f, payload.toFloat());
+  } else if (topic == T_BASE_PHASE) {
+    baselinePhase = payload;
+  }
+
+  lastBrainMsgMillis = millis();
+}
+
+void subscribeBrainTopics() {
+  client.subscribe(T_BRAIN_LEVEL);
+  client.subscribe(T_BRAIN_CALM);
+  client.subscribe(T_BRAIN_PULSE_HZ);
+  client.subscribe(T_BRAIN_MODE);
+  client.subscribe(T_BRAIN_DELTA);
+  client.subscribe(T_BRAIN_THETA);
+  client.subscribe(T_BRAIN_ALPHA);
+  client.subscribe(T_BRAIN_BETA);
+  client.subscribe(T_BRAIN_GAMMA);
+  client.subscribe(T_BASE_ACTIVE);
+  client.subscribe(T_BASE_PROGRESS);
+  client.subscribe(T_BASE_DURATION);
+  client.subscribe(T_BASE_PHASE);
+  Serial.println("[MQTT] Suscrito a topics brain-led de AYANAMI");
+}
+
+void connect() {
+  Serial.print("Conectando WiFi...");
+  while (WiFi.status() != WL_CONNECTED) { Serial.print("."); delay(1000); }
+  Serial.println("\n¡WiFi OK!");
+
+  Serial.print("Conectando Shiftr...");
+  while (!client.connect(mqtt_client_id, mqtt_user, mqtt_pass)) {
+    Serial.print("."); delay(1000);
+  }
+  Serial.println("\n¡Shiftr OK!");
+  subscribeBrainTopics();
+}
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+
+  dht.begin();
+
+  // Iniciar LEDs
+  strip.begin();
+  strip.setBrightness(60); 
+  strip.show();
+
+  WiFi.begin(ssid, pass);
+  client.begin("biomechanics-home.cloud.shiftr.io", net);
+  client.onMessage(messageReceived);
+  connect();
+}
+
+void loop() {
+  client.loop();
+  delay(10);
+  if (!client.connected()) connect();
+
+  unsigned long now = millis();
+
+  // ── 1. LECTURA CAPACITIVA ───────────────────────────────────────────────────
+  int   rawTouch = touchRead(touchPin);
+  bool  isTouched = (rawTouch > touchEMA * TOUCH_RATIO);
+
+  if (!isTouched) {
+    touchEMA = EMA_ALPHA * rawTouch + (1.0f - EMA_ALPHA) * touchEMA;
+  }
+
+  if (isTouched != lastTouchedState) {
+    lastTouchedState = isTouched;
+    client.publish(T_ESTADO, isTouched ? "TOCADO" : "LIBRE");
+    Serial.printf("[TOUCH] → %s  (raw=%d  ema=%.1f  umbral=%.1f)\n",
+                  isTouched ? "TOCADO" : "LIBRE", rawTouch, touchEMA, touchEMA * TOUCH_RATIO);
+  }
+
+  // ── 2. ANIMACIÓN DE LUCES (No bloqueante) ───────────────────────────────────
+  // ── 2. ANIMACIÓN DE LUCES (Ajustada al rango: 60 a 249) ───────────────────
+  if (now - lastLedMillis > INTERVAL_LEDS) {
+    lastLedMillis = now;
+
+    // Apagar LEDs fuera del círculo activo.
+    for (int i = 0; i < ACTIVE_START; i++) strip.setPixelColor(i, strip.Color(0, 0, 0));
+    for (int i = ACTIVE_END + 1; i < strip.numPixels(); i++) strip.setPixelColor(i, strip.Color(0, 0, 0));
+
+    if (baselineActive) {
+      // During baseline, fill the active ring from 0% to 100% over configured time.
+      float pct = constrain(baselineProgress / 100.0f, 0.0f, 1.0f);
+      int litCount = (int)roundf(pct * ACTIVE_COUNT);
+      uint8_t pr = 50, pg = 130, pb = 255;
+      if (baselinePhase == "acc_movement") {
+        pr = 216; pg = 154; pb = 42;
+      } else if (baselinePhase == "acc_neutral") {
+        pr = 75; pg = 55; pb = 137;
+      }
+
+      for (int i = ACTIVE_START; i <= ACTIVE_END; i++) {
+        int idx = i - ACTIVE_START;
+        if (idx < litCount) {
+          strip.setPixelColor(i, strip.Color(pr, pg, pb));
+        } else {
+          strip.setPixelColor(i, strip.Color(4, 4, 4));
+        }
+      }
+    } else if (isTouched) {
+      // Reacción solo en el rango [60 - 249]
+      uint8_t touchBoost = max((int)brainLedLevel, 150);
+      for (int i = ACTIVE_START; i <= ACTIVE_END; i++) {
+        strip.setPixelColor(i, strip.Color(0, touchBoost, 255));
+      }
+    } else {
+      // Orbes EEG orbitando en el anillo activo, con intensidad relativa por banda.
+      bool brainSignalFresh = (now - lastBrainMsgMillis) < 10000;
+      float targetLevelNorm = (brainSignalFresh ? brainLedLevel : 80) / 255.0f;
+
+      float bands[5] = {
+        brainSignalFresh ? bandDelta : 0.15f,
+        brainSignalFresh ? bandTheta : 0.15f,
+        brainSignalFresh ? bandAlpha : 0.15f,
+        brainSignalFresh ? bandBeta  : 0.15f,
+        brainSignalFresh ? bandGamma : 0.15f,
+      };
+
+      float sumBands = bands[0] + bands[1] + bands[2] + bands[3] + bands[4] + 0.0001f;
+      float speedMul = 0.8f + 0.7f * brainPulseHz;
+
+      for (int k = 0; k < 5; k++) {
+        orbAngles[k] += orbSpeeds[k] * speedMul * (INTERVAL_LEDS / 1000.0f);
+        if (orbAngles[k] > 2.0f * PI) orbAngles[k] -= 2.0f * PI;
+      }
+
+      for (int i = ACTIVE_START; i <= ACTIVE_END; i++) {
+        float pos = (float)(i - ACTIVE_START);
+        float rAcc = 0.0f;
+        float gAcc = 0.0f;
+        float bAcc = 0.0f;
+
+        for (int k = 0; k < 5; k++) {
+          float rel = bands[k] / sumBands;
+          float center = (orbAngles[k] / (2.0f * PI)) * (float)ACTIVE_COUNT;
+          float d = circularDistance(pos, center, (float)ACTIVE_COUNT);
+
+          // Decaimiento gaussiano: orbe compacto + halo suave.
+          float sigma = 6.0f + 8.0f * rel;
+          float gaussian = expf(-(d * d) / (2.0f * sigma * sigma));
+          float intensity = gaussian * rel * (0.35f + 0.65f * targetLevelNorm);
+
+          rAcc += ORB_COLORS[k][0] * intensity;
+          gAcc += ORB_COLORS[k][1] * intensity;
+          bAcc += ORB_COLORS[k][2] * intensity;
+        }
+
+        // Piso de ambiente mínimo para mantener continuidad visual del anillo.
+        float ambient = 3.0f;
+        uint8_t r = (uint8_t)constrain((int)(rAcc + ambient), 0, 255);
+        uint8_t g = (uint8_t)constrain((int)(gAcc + ambient), 0, 255);
+        uint8_t b = (uint8_t)constrain((int)(bAcc + ambient), 0, 255);
+        strip.setPixelColor(i, strip.Color(r, g, b));
+      }
+    }
+    strip.show();
+  }
+
+  // ── 3. ENVÍO RAW (MQTT) + PRINT SERIAL ──────────────────────────────────────
+  if (now - lastRawMillis > INTERVAL_RAW) {
+    lastRawMillis = now;
+    float ratio = (float)rawTouch / touchEMA;
+    client.publish(T_RAW, String(ratio, 2));
+    Serial.printf("[RAW]   raw=%d  ema=%.1f  ratio=%.2f%s\n",
+                  rawTouch, touchEMA, ratio, isTouched ? "  ← TOCADO" : "");
+  }
+
+  // ── 4. SENSORES AMBIENTALES + PRINT SERIAL ──────────────────────────────────
+  if (now - lastAireMillis > INTERVAL_AIRE) {
+    lastAireMillis = now;
+    client.publish(T_BASELINE, String(touchEMA, 1));
+    Serial.printf("[BASE]  ema=%.1f\n", touchEMA);
+
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (!isnan(t)) { client.publish(T_TEMPERATURA, String(t, 1)); }
+    if (!isnan(h)) { client.publish(T_HUMEDAD,     String(h, 1)); }
+    Serial.printf("[AIRE]  Temp: %.1f°C  Hum: %.1f%%\n", t, h);
+  }
+}

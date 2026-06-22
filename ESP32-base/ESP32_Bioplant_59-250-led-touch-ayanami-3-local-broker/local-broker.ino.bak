@@ -39,9 +39,12 @@ Adafruit_NeoPixel ring(RING_NUM_LEDS, RING_PIN, NEO_GRB + NEO_KHZ800);
 Adafruit_NeoPixel pillarL(PILLAR_NUM_LEDS, PILLAR_L_PIN, NEO_GRB + NEO_KHZ800);
 Adafruit_NeoPixel pillarR(PILLAR_NUM_LEDS, PILLAR_R_PIN, NEO_GRB + NEO_KHZ800);
 
-float       touchEMA        = 400.0f;   
-const float EMA_ALPHA       = 0.001f;   
-const float TOUCH_RATIO     = 1.30f;    
+float       touchEMA            = 400.0f;
+bool        touchBaselineReady  = false;
+const float EMA_ALPHA_IDLE      = 0.020f;
+const float EMA_ALPHA_TOUCHED   = 0.004f;
+const float TOUCH_PRESS_RATIO   = 1.30f;
+const float TOUCH_RELEASE_RATIO = 1.15f;
 
 // ─── Intervalos ───────────────────────────────────────────────────────────────
 #define INTERVAL_AIRE  60000   
@@ -79,6 +82,11 @@ const float TOUCH_RATIO     = 1.30f;
 #define T_AUDIO_HIGH     "/casa/taller/audio/high"
 #define T_AUDIO_ONSET    "/casa/taller/audio/onset"
 
+// Color pillars desde TouchDesigner
+#define T_PILLAR_HUE     "/casa/taller/lights/color/hue"
+#define T_PILLAR_SAT     "/casa/taller/lights/color/sat"
+#define T_PILLAR_VAL     "/casa/taller/lights/color/val"
+
 // Control MIDI (mapeado en TouchDesigner y publicado por MQTT)
 #define T_MIDI_MASTER    "/casa/taller/lights/midi/master"
 #define T_MIDI_SPEED     "/casa/taller/lights/midi/speed"
@@ -109,6 +117,12 @@ const float TOUCH_RATIO     = 1.30f;
 #define AUDIO_NOISE_GATE_LOW  0.06f
 #define AUDIO_NOISE_GATE_MID  0.08f
 #define AUDIO_NOISE_GATE_HIGH 0.10f
+
+// Respuesta del bajo: mantener corto, caer rápido, y evitar parpadeo decorativo.
+#define AUDIO_SIGNAL_HOLD_MS 220
+#define BASS_ATTACK_COEFF    0.72f
+#define BASS_RELEASE_COEFF   0.38f
+#define ROW_PULSE_DEPTH      0.015f
 
 // ─── Estado interno ───────────────────────────────────────────────────────────
 WiFiClient net;
@@ -157,6 +171,10 @@ float audioHigh = 0.0f;
 float audioOnset = 0.0f;
 unsigned long lastAudioMsgMillis = 0;
 
+float pillarHue = 0.08f;
+float pillarSat = 0.85f;
+float pillarVal = 0.85f;
+
 float lowEnv = 0.0f;
 float midEnv = 0.0f;
 float highEnv = 0.0f;
@@ -181,6 +199,33 @@ float clamp01(float v) {
   if (v < 0.0f) return 0.0f;
   if (v > 1.0f) return 1.0f;
   return v;
+}
+
+void hsvToRgb(float h, float s, float v, uint8_t &r, uint8_t &g, uint8_t &b) {
+  h = clamp01(h);
+  s = clamp01(s);
+  v = clamp01(v);
+
+  float hh = h * 6.0f;
+  int i = (int)floorf(hh);
+  float f = hh - i;
+  float p = v * (1.0f - s);
+  float q = v * (1.0f - s * f);
+  float t = v * (1.0f - s * (1.0f - f));
+
+  float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+  switch (i % 6) {
+    case 0: rr = v; gg = t; bb = p; break;
+    case 1: rr = q; gg = v; bb = p; break;
+    case 2: rr = p; gg = v; bb = t; break;
+    case 3: rr = p; gg = q; bb = v; break;
+    case 4: rr = t; gg = p; bb = v; break;
+    case 5: rr = v; gg = p; bb = q; break;
+  }
+
+  r = (uint8_t)constrain((int)(rr * 255.0f), 0, 255);
+  g = (uint8_t)constrain((int)(gg * 255.0f), 0, 255);
+  b = (uint8_t)constrain((int)(bb * 255.0f), 0, 255);
 }
 
 int pillarPhysicalIndex(int row, int col) {
@@ -264,54 +309,36 @@ void renderRingBrain(bool isTouched) {
 }
 
 void renderPillarsAudio() {
-  bool audioFresh = (millis() - lastAudioMsgMillis) < 5000;
+  bool audioFresh = (millis() - lastAudioMsgMillis) < AUDIO_SIGNAL_HOLD_MS;
   float targetLow = audioFresh ? clamp01(audioLow) : 0.0f;
 
   if (targetLow < AUDIO_NOISE_GATE_LOW) targetLow = 0.0f;
 
-  // Respuesta casi inmediata al bajo para minimizar latencia percibida.
-  lowEnv += (targetLow - lowEnv) * (0.28f + midiReaction * 0.22f);
-
-  float speed = 0.3f + (midiSpeed * 2.5f);
-  shimmerPhase += speed * (INTERVAL_LEDS / 1000.0f);
-  if (shimmerPhase > 2.0f * PI) shimmerPhase -= 2.0f * PI;
+  float envCoeff = (targetLow > lowEnv) ? BASS_ATTACK_COEFF : BASS_RELEASE_COEFF;
+  lowEnv += (targetLow - lowEnv) * envCoeff;
+  if (lowEnv < 0.003f) lowEnv = 0.0f;
 
   clearStrip(pillarL);
   clearStrip(pillarR);
 
-  float bassLevel = clamp01(targetLow * 1.95f);
+  float bassLevel = clamp01((targetLow * 0.82f + lowEnv * 0.18f) * 2.05f);
   float rowLevels[3] = { bassLevel, bassLevel, bassLevel };
   float master = clamp01(midiMaster);
+  uint8_t baseR, baseG, baseB;
+  hsvToRgb(pillarHue, pillarSat, pillarVal, baseR, baseG, baseB);
 
   for (int row = 0; row < PILLAR_ROWS; row++) {
     float level = clamp01(rowLevels[row]);
-    float rowPulse = 0.90f + 0.10f * sinf(shimmerPhase + row * 1.1f);
-    float intensity = level * rowPulse * master;
+    float intensity = level * master;
 
     for (int col = 0; col < PILLAR_COLS; col++) {
       int idxL = pillarPhysicalIndex(row, col);
       int idxR = pillarPhysicalIndex(row, PILLAR_COLS - 1 - col);
       if (idxL < 0 || idxR < 0) continue;
 
-      float baseIntensity = intensity;
-
-      uint8_t ar = (row == 0) ? 255 : (row == 1 ? 60 : 120);
-      uint8_t ag = (row == 0) ? 80  : (row == 1 ? 220 : 80);
-      uint8_t ab = (row == 0) ? 30  : (row == 1 ? 120 : 255);
-
-      int brainMixIdx = (row == 0) ? 3 : (row == 1 ? 2 : 1);
-      uint8_t br = ringOrbColors[brainMixIdx][0];
-      uint8_t bg = ringOrbColors[brainMixIdx][1];
-      uint8_t bb = ringOrbColors[brainMixIdx][2];
-      float cm = clamp01(midiColorMix);
-
-      float r = ((1.0f - cm) * ar + cm * br) * baseIntensity;
-      float g = ((1.0f - cm) * ag + cm * bg) * baseIntensity;
-      float b = ((1.0f - cm) * ab + cm * bb) * baseIntensity;
-
-      uint8_t rr = (uint8_t)constrain((int)r, 0, 255);
-      uint8_t gg = (uint8_t)constrain((int)g, 0, 255);
-      uint8_t bb2 = (uint8_t)constrain((int)b, 0, 255);
+      uint8_t rr = (uint8_t)constrain((int)(baseR * intensity), 0, 255);
+      uint8_t gg = (uint8_t)constrain((int)(baseG * intensity), 0, 255);
+      uint8_t bb2 = (uint8_t)constrain((int)(baseB * intensity), 0, 255);
 
       pillarL.setPixelColor(idxL, pillarL.Color(rr, gg, bb2));
       pillarR.setPixelColor(idxR, pillarR.Color(rr, gg, bb2));
@@ -399,6 +426,12 @@ void messageReceived(String &topic, String &payload) {
   } else if (topic == T_AUDIO_ONSET) {
     audioOnset = clamp01(payload.toFloat());
     lastAudioMsgMillis = millis();
+  } else if (topic == T_PILLAR_HUE) {
+    pillarHue = clamp01(payload.toFloat());
+  } else if (topic == T_PILLAR_SAT) {
+    pillarSat = clamp01(payload.toFloat());
+  } else if (topic == T_PILLAR_VAL) {
+    pillarVal = clamp01(payload.toFloat());
   } else if (topic == T_MIDI_MASTER) {
     midiMaster = clamp01(payload.toFloat());
   } else if (topic == T_MIDI_SPEED) {
@@ -437,6 +470,9 @@ void subscribeAudioTopics() {
   clientLocal.subscribe(T_AUDIO_MID);
   clientLocal.subscribe(T_AUDIO_HIGH);
   clientLocal.subscribe(T_AUDIO_ONSET);
+  clientLocal.subscribe(T_PILLAR_HUE);
+  clientLocal.subscribe(T_PILLAR_SAT);
+  clientLocal.subscribe(T_PILLAR_VAL);
   clientLocal.subscribe(T_MIDI_MASTER);
   clientLocal.subscribe(T_MIDI_SPEED);
   clientLocal.subscribe(T_MIDI_REACTION);
@@ -561,18 +597,30 @@ void loop() {
   unsigned long now = millis();
 
   // ── 1. LECTURA CAPACITIVA ───────────────────────────────────────────────────
-  int   rawTouch = touchRead(touchPin);
-  bool  isTouched = (rawTouch > touchEMA * TOUCH_RATIO);
-
-  if (!isTouched) {
-    touchEMA = EMA_ALPHA * rawTouch + (1.0f - EMA_ALPHA) * touchEMA;
+  int rawTouch = touchRead(touchPin);
+  if (!touchBaselineReady) {
+    touchEMA = (float)rawTouch;
+    touchBaselineReady = true;
   }
+
+  float touchPressThreshold = touchEMA * TOUCH_PRESS_RATIO;
+  float touchReleaseThreshold = touchEMA * TOUCH_RELEASE_RATIO;
+  bool isTouched = lastTouchedState
+                 ? (rawTouch > touchReleaseThreshold)
+                 : (rawTouch > touchPressThreshold);
+
+  float emaAlpha = isTouched ? EMA_ALPHA_TOUCHED : EMA_ALPHA_IDLE;
+  touchEMA = emaAlpha * rawTouch + (1.0f - emaAlpha) * touchEMA;
 
   if (isTouched != lastTouchedState) {
     lastTouchedState = isTouched;
     clientLocal.publish(T_ESTADO, isTouched ? "TOCADO" : "LIBRE");
-    Serial.printf("[TOUCH] → %s  (raw=%d  ema=%.1f  umbral=%.1f)\n",
-                  isTouched ? "TOCADO" : "LIBRE", rawTouch, touchEMA, touchEMA * TOUCH_RATIO);
+    Serial.printf("[TOUCH] → %s  (raw=%d  ema=%.1f  on=%.1f  off=%.1f)\n",
+            isTouched ? "TOCADO" : "LIBRE",
+            rawTouch,
+            touchEMA,
+            touchPressThreshold,
+            touchReleaseThreshold);
   }
 
   // ── 2. ANIMACIÓN DE LUCES (No bloqueante) ───────────────────────────────────

@@ -64,6 +64,10 @@ _last_sent_value = {
 }
 
 
+def _sensitivity_op():
+    return op('midi_audio_sensitivity')
+
+
 def _now_ms():
     return int(absTime.seconds * 1000)
 
@@ -80,6 +84,45 @@ def _clamp01(v):
     return x
 
 
+def _read_sensitivity(name):
+    ctrl = _sensitivity_op()
+    if ctrl is None:
+        return 0.50
+
+    try:
+        if name == 'low':
+            return _clamp01(float(ctrl.par.value0.eval()))
+        if name == 'mid':
+            return _clamp01(float(ctrl.par.value1.eval()))
+        if name == 'high':
+            return _clamp01(float(ctrl.par.value2.eval()))
+    except Exception:
+        return 0.50
+
+    return 0.50
+
+
+def _shape_by_sensitivity(name, value):
+    v = _clamp01(value)
+    sens = _read_sensitivity(name)
+
+    base_gate = {
+        'rms': 0.020,
+        'low': 0.028,
+        'mid': 0.035,
+        'high': 0.040,
+        'onset': 0.000,
+    }.get(name, 0.020)
+
+    gate = base_gate * (1.18 - sens)
+    if v <= gate:
+        return 0.0
+
+    shaped = (v - gate) / max(0.001, (1.0 - gate))
+    gain = 0.65 + (0.95 * sens)
+    return _clamp01(shaped * gain)
+
+
 def _publish_feature(name, value):
     mqtt = op('mqttclient_audio')
     if mqtt is None:
@@ -91,7 +134,7 @@ def _publish_feature(name, value):
     if (now - last) < channel_rate_limit:
         return
 
-    v = _clamp01(value)
+    v = _shape_by_sensitivity(name, value)
     if v < NOISE_FLOOR.get(name, 0.0):
         v = 0.0
 

@@ -18,6 +18,7 @@ Flujo: Muse → Mind Monitor (OSC) → AYANAMI → OSC TouchDesigner + Realtime 
 import sys
 import time # Para la pausa inicial
 import os    # Para variables de entorno del publisher
+import importlib
 
 import math, re, threading, logging, socket
 from collections import deque
@@ -58,6 +59,138 @@ try:
 except Exception as _e:
     print(f"⚠️  Realtime publisher no disponible: {_e}")
     publisher = None
+# ------------------------------------------------------------------
+
+
+# --- Brain → ESP32 LED publisher (MQTT) ----------------------------
+class BrainLedPublisher:
+    """Publica métricas EEG resumidas para controlar LEDs en ESP32 vía MQTT."""
+
+    def __init__(self):
+        self.enabled = os.environ.get("BRAIN_LED_MQTT_ENABLED", "1").strip() not in ("0", "false", "False")
+        self.host = os.environ.get("BRAIN_LED_MQTT_HOST", "biomechanics-home.cloud.shiftr.io")
+        self.port = int(os.environ.get("BRAIN_LED_MQTT_PORT", "1883"))
+        self.username = os.environ.get("BRAIN_LED_MQTT_USER", "biomechanics-home")
+        self.password = os.environ.get("BRAIN_LED_MQTT_PASS", "du8bKKeWl3mLh3pZ")
+        self.topic_root = os.environ.get("BRAIN_LED_MQTT_TOPIC_ROOT", "/casa/taller/brain/led").rstrip("/")
+        self.rate_hz = float(os.environ.get("BRAIN_LED_MQTT_RATE_HZ", "8.0"))
+
+        self.client = None
+        self.connected = False
+        self.last_sent_at = 0.0
+
+    def _on_connect(self, _client, _userdata, _flags, rc):
+        self.connected = (rc == 0)
+        if self.connected:
+            print(f"💡 Brain LED publisher activo → {self.host}:{self.port} ({self.topic_root})")
+        else:
+            print(f"⚠️  Brain LED publisher sin conexión MQTT (rc={rc})")
+
+    def _safe_publish(self, topic, payload):
+        if not self.connected or self.client is None:
+            return
+        try:
+            self.client.publish(topic, payload, qos=0, retain=False)
+        except Exception:
+            pass
+
+    def start(self):
+        if not self.enabled:
+            print("ℹ️  Brain LED publisher desactivado (BRAIN_LED_MQTT_ENABLED=0)")
+            return
+
+        try:
+            mqtt = importlib.import_module("paho.mqtt.client")
+            self.client = mqtt.Client(client_id="ayanami_brain_led", clean_session=True)
+            if self.username:
+                self.client.username_pw_set(self.username, self.password)
+            self.client.on_connect = self._on_connect
+            self.client.connect(self.host, self.port, keepalive=30)
+            self.client.loop_start()
+        except ModuleNotFoundError:
+            print("⚠️  Brain LED publisher inactivo: falta paho-mqtt")
+        except Exception as e:
+            self.client = None
+            self.connected = False
+            print(f"⚠️  Brain LED publisher no disponible: {e}")
+
+    def stop(self):
+        if self.client is None:
+            return
+        try:
+            self.client.loop_stop()
+            self.client.disconnect()
+        except Exception:
+            pass
+        self.connected = False
+
+    def publish_from_bands(self, delta, theta, alpha, beta, gamma):
+        """Convierte bandas EEG a señales simples para firmware ESP32."""
+        now = time.time()
+        min_interval = 1.0 / max(self.rate_hz, 0.1)
+        if (now - self.last_sent_at) < min_interval:
+            return
+        self.last_sent_at = now
+
+        bands = {
+            "delta": max(0.0, float(delta)),
+            "theta": max(0.0, float(theta)),
+            "alpha": max(0.0, float(alpha)),
+            "beta": max(0.0, float(beta)),
+            "gamma": max(0.0, float(gamma)),
+        }
+        dominant = "alpha"
+        dominant_val = -1.0
+        for band_name, band_val in bands.items():
+            if band_val > dominant_val:
+                dominant_val = band_val
+                dominant = band_name
+
+        calm_ratio = (bands["alpha"] + bands["theta"]) / (bands["beta"] + bands["gamma"] + 1e-6)
+        calm_norm = max(0.0, min(1.0, (calm_ratio - 0.6) / 1.8))
+
+        # Nivel visual en rango útil para WS2812B.
+        led_level = int(round(25 + calm_norm * 215))
+        pulse_hz = 0.10 + (1.0 - calm_norm) * 0.65
+
+        if dominant in ("beta", "gamma"):
+            mode = "TENSION"
+        elif dominant == "alpha":
+            mode = "INMERSION"
+        elif dominant in ("theta", "delta"):
+            mode = "VOID"
+        else:
+            mode = "UMBRAL"
+
+        self._safe_publish(f"{self.topic_root}/level", str(led_level))
+        self._safe_publish(f"{self.topic_root}/calm", f"{calm_norm:.3f}")
+        self._safe_publish(f"{self.topic_root}/pulse_hz", f"{pulse_hz:.3f}")
+        self._safe_publish(f"{self.topic_root}/mode", mode)
+
+        # Valores por banda para animación orbital en ESP32.
+        self._safe_publish(f"{self.topic_root}/bands/delta", f"{bands['delta']:.4f}")
+        self._safe_publish(f"{self.topic_root}/bands/theta", f"{bands['theta']:.4f}")
+        self._safe_publish(f"{self.topic_root}/bands/alpha", f"{bands['alpha']:.4f}")
+        self._safe_publish(f"{self.topic_root}/bands/beta", f"{bands['beta']:.4f}")
+        self._safe_publish(f"{self.topic_root}/bands/gamma", f"{bands['gamma']:.4f}")
+
+    def publish_baseline_event(self, phase, event_type, value=0.0):
+        """Publica estado de baseline para visualización de progreso en ESP32."""
+        self._safe_publish(f"{self.topic_root}/baseline/phase", str(phase))
+        if event_type == "start":
+            self._safe_publish(f"{self.topic_root}/baseline/active", "1")
+            self._safe_publish(f"{self.topic_root}/baseline/duration_sec", f"{float(value):.2f}")
+            self._safe_publish(f"{self.topic_root}/baseline/progress", "0")
+        elif event_type == "progress":
+            pct = max(0.0, min(100.0, float(value)))
+            self._safe_publish(f"{self.topic_root}/baseline/progress", f"{pct:.1f}")
+        elif event_type == "end":
+            self._safe_publish(f"{self.topic_root}/baseline/progress", "100")
+            self._safe_publish(f"{self.topic_root}/baseline/active", "0")
+
+
+brain_led_publisher = BrainLedPublisher()
+brain_led_publisher.start()
 # ------------------------------------------------------------------
 
 
@@ -270,12 +403,15 @@ def send_baseline_event(phase, event_type, duration=0):
         if event_type == "start":
             # Enviar inicio de baseline
             send_proc("/py/baseline/start", [phase, duration], force=True)
+            brain_led_publisher.publish_baseline_event(phase, event_type, duration)
         elif event_type == "progress":
             # Enviar progreso (0-100)
             send_proc(f"/py/baseline/{phase}/progress", float(duration), force=True)
+            brain_led_publisher.publish_baseline_event(phase, event_type, duration)
         elif event_type == "end":
             # Enviar término de baseline
             send_proc("/py/baseline/end", [phase], force=True)
+            brain_led_publisher.publish_baseline_event(phase, event_type, 100)
     except Exception as e:
         if debug_mode:
             print(f"Error enviando evento baseline: {e}")
@@ -1130,6 +1266,16 @@ def process_eeg_multichannel(vals):
             # promediando los 4 canales por banda — sin esto, /live recibe puros ceros.
             if publisher and len(multichannel_avgs) == 5:
                 publisher.update_bands(*multichannel_avgs)
+
+            # LED bridge MQTT para ESP32 (usar magnitud promedio por banda).
+            if len(multichannel_avgs) == 5:
+                brain_led_publisher.publish_from_bands(
+                    delta=abs(multichannel_avgs[0]),
+                    theta=abs(multichannel_avgs[1]),
+                    alpha=abs(multichannel_avgs[2]),
+                    beta=abs(multichannel_avgs[3]),
+                    gamma=abs(multichannel_avgs[4]),
+                )
         except Exception as e:
             if debug_mode:
                 print(f"Error enviando bands_signed_env por onda: {e}")
@@ -1204,6 +1350,14 @@ def process_eeg_average():
                 # Realtime → biomechanics.cl/live
                 if publisher:
                     publisher.update_bands(*osc_band_values_signed)
+            if len(osc_band_values_env)==5:
+                brain_led_publisher.publish_from_bands(
+                    delta=osc_band_values_env[0],
+                    theta=osc_band_values_env[1],
+                    alpha=osc_band_values_env[2],
+                    beta=osc_band_values_env[3],
+                    gamma=osc_band_values_env[4],
+                )
             # Enviar raw RMS con 3 decimales
             if len(osc_band_values_raw)==5:
                 raw_3 = [round(x,3) if (isinstance(x,(int,float)) and not math.isnan(x)) else float('nan') for x in osc_band_values_raw]
@@ -1926,18 +2080,8 @@ def simulation_loop():
             accY=0.6*math.cos(0.12*t_sim+1.0)
             accZ=0.1*math.sin(0.08*t_sim+2.0)
             osc_acc = [accX, accY, accZ]
-            
-            # Actualizar estado
-            for i, n in enumerate(FILTS.keys()):
-                bands[n]['signed_env'] = osc_signed[i]
-                bands[n]['env'] = osc_env[i]
-                bands[n]['cc'] = scale(bands[n]['env'], 0, Z_MAX)
-                set_cc(n, bands[n]['cc'])
-            for i, a in enumerate(['x', 'y', 'z']):
-                acc[a] = osc_acc[i]
-                set_cc('acc'+a, scale(acc[a], -1.0, 1.0))
-            
-            # Generar valores raw simulados
+
+            # Generar valores raw simulados (antes de actualizar estado, para poder asignar rms)
             osc_raw = [
                 MU_DEFAULTS.get('delta', 1.2) + 0.3*math.sin(0.25*t_sim),
                 MU_DEFAULTS.get('theta', 1.0) + 0.2*math.sin(0.45*t_sim+1.5),
@@ -1945,13 +2089,44 @@ def simulation_loop():
                 MU_DEFAULTS.get('beta', 0.8) + 0.15*math.sin(1.05*t_sim+4.5),
                 MU_DEFAULTS.get('gamma', 0.5) + 0.1*math.sin(1.55*t_sim+6.0)
             ]
+
+            # Actualizar estado
+            for i, n in enumerate(FILTS.keys()):
+                bands[n]['signed_env'] = osc_signed[i]
+                bands[n]['env'] = osc_env[i]
+                bands[n]['rms'] = osc_raw[i]   # evita r=nan en line_post()
+                bands[n]['cc'] = scale(bands[n]['env'], 0, Z_MAX)
+                set_cc(n, bands[n]['cc'])
+            for i, a in enumerate(['x', 'y', 'z']):
+                acc[a] = osc_acc[i]
+                set_cc('acc'+a, scale(acc[a], -1.0, 1.0))
             
             # 5. Enviar OSC
             send_proc("/py/bands_signed_env", osc_signed, force=True)
             send_proc("/py/bands_env", osc_env, force=True)
             send_proc("/py/bands_raw", osc_raw, force=True)
             send_proc("/py/acc", osc_acc, force=True)
-            
+
+            # 5b. Alimentar Realtime publisher (→ biomechanics.cl/live)
+            if publisher:
+                publisher.update_bands(
+                    delta=s_env_delta,
+                    theta=s_env_theta,
+                    alpha=s_env_alpha,
+                    beta=s_env_beta,
+                    gamma=s_env_gamma,
+                )
+                publisher.update_acc_deviation(dx=accX, dy=accY, dz=accZ)
+
+            # Publicar control cerebral para ESP32 LED vía MQTT.
+            brain_led_publisher.publish_from_bands(
+                delta=env_delta,
+                theta=env_theta,
+                alpha=env_alpha,
+                beta=env_beta,
+                gamma=env_gamma,
+            )
+
             # Si modo multicanal, enviar también por canal
             if eeg_processing_mode == 'individual':
                 for idx, ch_name in enumerate(EEG_CHANNELS):
@@ -2217,6 +2392,13 @@ finally:
             print(f"  ✓ Realtime publisher cerrado (sent={publisher.stats['sent']}, failed={publisher.stats['failed']})")
         except Exception as _e:
             print(f"  ⚠️  Error cerrando publisher: {_e}")
+
+    # Cerrar publisher MQTT Brain→LED
+    try:
+        brain_led_publisher.stop()
+        print("  ✓ Brain LED publisher cerrado")
+    except Exception as _e:
+        print(f"  ⚠️  Error cerrando Brain LED publisher: {_e}")
     
     print("\n✅ Programa finalizado correctamente.")
     sys.exit(0)

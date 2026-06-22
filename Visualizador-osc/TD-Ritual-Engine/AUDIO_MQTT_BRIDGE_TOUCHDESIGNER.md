@@ -50,8 +50,9 @@ From this repo, you get the callback script ready to paste and exact network rec
 
 6. Add MQTT client
 - Add `mqttclient_audio` (MQTT Client DAT)
-- Broker: `biomechanics-home.cloud.shiftr.io`
-- Username/password: your existing broker credentials
+- Broker: `192.168.100.225`
+- Port: `1883`
+- No username, no password
 - Connect and verify status is connected
 
 7. Add CHOP Execute DAT
@@ -64,9 +65,10 @@ From this repo, you get the callback script ready to paste and exact network rec
 8. Optional MIDI controls publishing
 - You can publish:
   - `/casa/taller/lights/midi/master`
-  - `/casa/taller/lights/midi/speed`
-  - `/casa/taller/lights/midi/reaction`
-  - `/casa/taller/lights/midi/color_mix`
+- For pillar color, use HSV topics from Launchpad:
+  - `/casa/taller/lights/color/hue`
+  - `/casa/taller/lights/color/sat`
+  - `/casa/taller/lights/color/val`
 
 9. Komplete Kontrol sensitivity control (low/mid/high)
 - Add another `MIDI In CHOP` for your Komplete Kontrol keyboard.
@@ -77,7 +79,14 @@ From this repo, you get the callback script ready to paste and exact network rec
   - `high_sens`
 - Paste `scripts/td_komplete_kontrol_sensitivity_callbacks.py` into the CHOP Execute DAT.
 - In that script, adjust `KNOB_MAP` to match the actual CC channel names printed by TouchDesigner.
-- Use those channels to drive the thresholds/ranges in your `low`, `mid`, and `high` analysis branches.
+- The audio publish script will read those values and gate the final MQTT output before the ESP32 sees it.
+
+10. Launchpad X 8x8 color grid
+- Add another `MIDI In CHOP` for your Launchpad X in programmer mode.
+- Create a `CHOP Execute DAT` pointing to it.
+- Paste `scripts/td_launchpad_mqtt_callbacks.py` into that DAT.
+- The 8x8 pads should map to a hue/saturation/value grid.
+- The ESP32 will read those HSV values and render the pillars with that color while audio controls intensity.
 
 ## Suggested TD wiring for sensitivity
 1. `midiin_komplete` → `chop_exec_komplete_sensitivity`
@@ -85,10 +94,16 @@ From this repo, you get the callback script ready to paste and exact network rec
 3. `midi_audio_sensitivity.mid_sens` → mid band Range/Math threshold
 4. `midi_audio_sensitivity.high_sens` → high band Range/Math threshold
 
+## Suggested TD wiring for color
+1. `midiin_launchpad` → `chop_exec_launchpad_color`
+2. Launchpad pads publish HSV topics directly to MQTT
+3. ESP32 subscribes to `/casa/taller/lights/color/{hue,sat,val}`
+
 ## Practical interpretation
 - Higher knob value = more sensitivity = easier to trigger.
 - Lower knob value = less sensitivity = stricter gate.
 - Start from `0.5` on all three knobs and tune live while music is playing.
+- Launchpad grid: left/right changes hue, up/down changes saturation/value.
 
 ## Validation checklist
 1. In ESP32 serial, both pillars react to music dynamics.
