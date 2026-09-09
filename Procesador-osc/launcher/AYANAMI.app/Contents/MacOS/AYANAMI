@@ -19,6 +19,6 @@ fi
 osascript <<APPLESCRIPT
 tell application "Terminal"
     activate
-    do script "cd '$AYANAMI_DIR' && '$PYTHON_BIN' ayanami.py"
+    do script "cd '$AYANAMI_DIR' && '$PYTHON_BIN' ayanami_gui.py"
 end tell
 APPLESCRIPT

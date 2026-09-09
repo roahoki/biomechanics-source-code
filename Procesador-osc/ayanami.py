@@ -31,6 +31,17 @@ try:
 except ImportError as e: print(f"!!! ERROR: Falta librería: {e}\nInstala dependencias"); input("Enter..."); sys.exit(1)
 # --------------------
 
+# --- Modo headless (lanzado desde GUI) ---
+import argparse as _argparse, json as _json
+_hparser = _argparse.ArgumentParser(add_help=False)
+_hparser.add_argument('--headless', action='store_true', default=False)
+_hparser.add_argument('--config', default=None)
+_hargs, _ = _hparser.parse_known_args()
+HEADLESS_MODE   = _hargs.headless
+GUI_CONFIG_PATH = _hargs.config
+_HEADLESS_CFG   = {}   # se llena en show_main_menu() si headless
+# -----------------------------------------
+
 # --- Pausa inicial ---
 print("="*60)
 print("  AYANAMI · brain signal orchestrator")
@@ -92,20 +103,155 @@ is_simulation = False
 use_eeg = use_acc = use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
 baseline_duration_seconds = 10
 meditation_timer_minutes = 0   # 0 = sin límite; >0 = temporizador automático
+session_replay_file = None     # path del CSV elegido en la opción "Reproducir sesión grabada"
+session_replay_speed = 1.0     # 1.0 = tiempo real, 2.0 = doble velocidad, etc.
+
+# --- Control de reproducción de sesión (leído/escrito por listen_shortcuts) ---
+replay_active = False          # True mientras session_replay_loop() está corriendo
+replay_paused = False
+replay_commands = []           # cola de comandos: [('seek', +-15), ('loop_in', None), ...]
+replay_loop_in = None          # segundos, relativo al inicio de la sesión
+replay_loop_out = None
+replay_loop_enabled = False
+
+def _get_session_duration(path):
+    """Duración real de una sesión grabada, leída del propio CSV (nunca inferida del tamaño).
+    Soporta ambos formatos usados por DataRecorder a lo largo del tiempo:
+    - formato con columna 'time_sec' (v24/v25): duracion = ultimo - primero
+    - formato Mind Monitor con 'TimeStamp' ISO (actual): duracion = ultimo ts - primer ts
+    Devuelve (num_muestras, duracion_segundos)."""
+    import csv as _csv
+    from datetime import datetime as _dt
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.readlines()
+    except Exception:
+        return 0, 0.0
+    if not lines:
+        return 0, 0.0
+
+    header = lines[0]
+    data_lines = [l for l in lines[1:] if l.strip() and not l.lstrip().startswith('#')]
+    if not data_lines:
+        return 0, 0.0
+
+    rows = list(_csv.DictReader([header] + data_lines))
+    if not rows:
+        return 0, 0.0
+
+    if 'time_sec' in rows[0]:
+        try:
+            return len(rows), max(0.0, float(rows[-1]['time_sec']) - float(rows[0]['time_sec']))
+        except (ValueError, TypeError):
+            pass
+
+    ts_field = 'TimeStamp' if 'TimeStamp' in rows[0] else ('timestamp' if 'timestamp' in rows[0] else None)
+    if ts_field is None:
+        return len(rows), 0.0
+
+    def _ts(value):
+        value = (value or '').strip()
+        for fmt in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%dT%H:%M:%S.%f'):
+            try:
+                return _dt.strptime(value, fmt)
+            except ValueError:
+                continue
+        return None
+
+    first_ts, last_ts = _ts(rows[0][ts_field]), _ts(rows[-1][ts_field])
+    duration = (last_ts - first_ts).total_seconds() if (first_ts and last_ts) else 0.0
+    return len(rows), duration
+
+
+def _format_duration(seconds):
+    seconds = int(seconds)
+    if seconds >= 60:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds}s"
+
+
+def _pick_session_csv():
+    """Lista archivos meditacion_*.csv junto a este script y deja elegir uno + velocidad.
+    Devuelve la ruta elegida (guardando la velocidad en session_replay_speed), o None si se cancela."""
+    global session_replay_speed
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    files = sorted(
+        [f for f in os.listdir(script_dir) if f.startswith('meditacion_') and f.endswith('.csv')],
+        reverse=True,
+    )
+    if not files:
+        print(f"❌ No hay archivos meditacion_*.csv en {script_dir}")
+        return None
+
+    print("\n📊 Sesiones grabadas disponibles:\n")
+    for i, fn in enumerate(files, 1):
+        num_samples, duration = _get_session_duration(os.path.join(script_dir, fn))
+        if num_samples == 0:
+            print(f"{i}. {fn}  (vacía)")
+        else:
+            print(f"{i}. {fn}  ({_format_duration(duration)}, {num_samples} muestras)")
+
+    sel = input(f"\nElegí sesión (1-{len(files)}, 0=cancelar): ").strip()
+    try:
+        idx = int(sel)
+    except ValueError:
+        print("❌ Opción inválida")
+        return None
+    if idx == 0:
+        return None
+    if not (1 <= idx <= len(files)):
+        print("❌ Opción inválida")
+        return None
+
+    speed_str = input("Velocidad de reproducción (1.0=tiempo real, 2.0=2x, default=1.0): ").strip()
+    try:
+        session_replay_speed = float(speed_str) if speed_str else 1.0
+        if session_replay_speed <= 0:
+            session_replay_speed = 1.0
+    except ValueError:
+        session_replay_speed = 1.0
+
+    return os.path.join(script_dir, files[idx - 1])
 
 def show_main_menu():
     """Muestra el menú principal y procesa la selección del usuario."""
-    global is_simulation, use_eeg, use_acc, use_ppg, use_jaw, use_myo, use_temp_hum, use_plant1, use_plant2, use_dist, baseline_duration_seconds, meditation_timer_minutes, eeg_processing_mode, in_menu, pause_outputs, save_data
-    
+    global is_simulation, use_eeg, use_acc, use_ppg, use_jaw, use_myo, use_temp_hum, use_plant1, use_plant2, use_dist, baseline_duration_seconds, meditation_timer_minutes, eeg_processing_mode, in_menu, pause_outputs, save_data, session_replay_file, session_replay_speed
+
+    # Modo headless (lanzado desde GUI): leer config JSON, sin input().
+    if HEADLESS_MODE and GUI_CONFIG_PATH:
+        try:
+            with open(GUI_CONFIG_PATH) as _f:
+                _HEADLESS_CFG.update(_json.load(_f))
+            _mode = _HEADLESS_CFG.get('mode', 'simulation')
+            is_simulation  = (_mode == 'simulation')
+            use_eeg        = _HEADLESS_CFG.get('use_eeg', True)
+            use_acc        = _HEADLESS_CFG.get('use_acc', True)
+            use_ppg        = _HEADLESS_CFG.get('use_ppg', False)
+            use_jaw        = _HEADLESS_CFG.get('use_jaw', False)
+            use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
+            eeg_processing_mode       = _HEADLESS_CFG.get('eeg_processing_mode', 'individual')
+            save_data                 = _HEADLESS_CFG.get('save_data', False)
+            baseline_duration_seconds = int(_HEADLESS_CFG.get('baseline_duration_seconds', 30))
+            meditation_timer_minutes  = int(_HEADLESS_CFG.get('meditation_timer_minutes', 0))
+            in_menu = False; pause_outputs = False
+            print(f"[GUI] Config: mode={_mode}, baseline={baseline_duration_seconds}s, timer={meditation_timer_minutes}min, eeg_mode={eeg_processing_mode}", flush=True)
+        except Exception as _e:
+            print(f"[GUI] Error leyendo config: {_e}. Usando simulación.", flush=True)
+            is_simulation = True; use_eeg = True
+            in_menu = False; pause_outputs = False
+        return
+
     in_menu = False  # Salir del menú cuando se selecciona una opción
     pause_outputs = False  # Reanudar outputs
-    
+
     print("\n=== SELECCIÓN DE FUENTE DE DATOS ===")
     print("0. Modo Simulador (Datos Falsos)")
     print("1. Solo Sensor Cerebral (Muse) [avanzado]")
     print("2. ⟳  Modo Meditación  (preset rápido — EEG + ACC + PPG + timer + auto-upload)")
-    print("3. Salir")
-    choice = input("Selecciona una opción (0-3): ").strip()
+    print("3. ▶  Reproducir sesión grabada (CSV → Ableton/TD, como si fuera en vivo)")
+    print("4. 🎚️  Track Analyzer (separar stems)")
+    print("5. Salir")
+    choice = input("Selecciona una opción (0-5): ").strip()
 
     is_simulation = (choice == '0')
     use_eeg = use_acc = use_ppg = use_jaw = use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
@@ -169,6 +315,18 @@ def show_main_menu():
                     break
                 except ValueError: print("⚠️ Ingresa un número válido")
     elif choice == '3':
+        picked = _pick_session_csv()
+        if picked is None:
+            show_main_menu()
+            return
+        session_replay_file = picked
+        use_myo = use_temp_hum = use_plant1 = use_plant2 = use_dist = False
+    elif choice == '4':
+        import subprocess
+        subprocess.run([sys.executable, "/Users/tomas/Music/Demucs/process_tracks.py"])
+        show_main_menu()
+        return
+    elif choice == '5':
         print("Saliendo."); return_to_menu(exit_app=True)
     else:
         print("Opción inválida."); show_main_menu()
@@ -199,7 +357,7 @@ OSC_PORT = 5001; MY_LOCAL_IP = get_local_ip()
 #   Mind Monitor prefix = 'muse'   → topics llegan como  /muse/muse/eeg, /muse/muse/acc, ...
 #   Mind Monitor prefix = 'foo'    → topics llegan como  /foo/muse/eeg, ...
 # Configuración actual: Mind Monitor prefix = 'muse' → doble /muse/muse
-OSC_PREFIX = "/muse/muse"
+OSC_PREFIX = "/muse"
 # ------------------------------------
 
 # --- Menú de Selección con Opción 0 ---
@@ -214,7 +372,7 @@ eeg_processing_mode = 'average'  # 'average' o 'individual'
 show_main_menu()
 
 any_sensor_selected = any((use_eeg, use_acc, use_ppg, use_gyro, use_jaw, use_myo, use_temp_hum, use_plant1, use_plant2, use_dist))
-if not any_sensor_selected and not is_simulation:
+if not any_sensor_selected and not is_simulation and not session_replay_file:
     print("\nAdvertencia: Ningún sensor específico fue seleccionado.")
 if True:
     print("="*40+"\n")
@@ -237,6 +395,48 @@ try:
     print("="*50+f"\n    ► Enviando a Processing -> IP: {PROC_IP} | Puerto: {PROC_PORT}\n"+"="*50+"\n")
 except Exception as e: print(f"!!! ERROR FATAL creando cliente OSC: {e}"); input("Enter..."); sys.exit(1)
 
+# --- Ableton OSC Config ---
+# Edita ABLETON_MAP para cambiar qué señales llegan a Ableton y a qué rutas OSC.
+# En M4L usa un objeto `udpreceive ABLETON_PORT` y mapea las rutas que definas aquí.
+ABLETON_IP   = "127.0.0.1"
+ABLETON_PORT = 11000
+ABLETON_ENABLED = True
+
+ABLETON_MAP = {
+    # EEG — signed z-score por banda (float, rango ~-3 a +3; >0 = sobre baseline)
+    "delta":  "/ayanami/delta",
+    "theta":  "/ayanami/theta",
+    "alpha":  "/ayanami/alpha",
+    "beta":   "/ayanami/beta",
+    "gamma":  "/ayanami/gamma",
+    # Acelerómetro — desviación respecto a posición neutral calibrada
+    "acc_x":  "/ayanami/acc_x",
+    "acc_y":  "/ayanami/acc_y",
+    "acc_z":  "/ayanami/acc_z",
+    # Fisiológico
+    "bpm":    "/ayanami/bpm",
+    "jaw":    "/ayanami/jaw",
+    "blink":  "/ayanami/blink",
+    # Sensores ambientales (ESP32 → Shiftr MQTT)
+    "plant1": "/ayanami/plant1",  # humedad suelo 0-100
+}
+
+# Aplicar overrides del config GUI si está en modo headless
+if HEADLESS_MODE and _HEADLESS_CFG:
+    ABLETON_PORT    = int(_HEADLESS_CFG.get('ableton_port', ABLETON_PORT))
+    ABLETON_ENABLED = bool(_HEADLESS_CFG.get('ableton_enabled', ABLETON_ENABLED))
+    if 'ableton_map' in _HEADLESS_CFG:
+        ABLETON_MAP = _HEADLESS_CFG['ableton_map']
+
+ableton_client = None
+try:
+    if ABLETON_ENABLED:
+        ableton_client = SimpleUDPClient(ABLETON_IP, ABLETON_PORT)
+        print(f"🎹 Ableton OSC activo → {ABLETON_IP}:{ABLETON_PORT}")
+except Exception as _e:
+    print(f"⚠️  Ableton OSC no disponible: {_e}")
+# --------------------------
+
 # --- Wrapper para enviar OSC que respeta el modo recalibración/pause ---
 in_recalibration = False
 pause_outputs = False
@@ -257,6 +457,48 @@ def send_proc(path, data, force=False):
     except BlockingIOError:
         # Socket no-bloqueante saturado, ignorar silenciosamente
         pass
+    except Exception:
+        pass
+
+def send_ableton(signal_name, value):
+    """Envía una señal a Ableton Live vía OSC (M4L udpreceive en ABLETON_PORT).
+    signal_name debe estar en ABLETON_MAP; value se convierte a float."""
+    global ableton_client
+    if ableton_client is None or pause_outputs:
+        return
+    path = ABLETON_MAP.get(signal_name)
+    if path is None:
+        return
+    try:
+        ableton_client.send_message(path, float(value))
+    except Exception:
+        pass
+
+_last_emit_t = 0.0
+def _emit_state():
+    """Emite estado JSON a stdout para la GUI (solo en modo headless). Máx 2 Hz."""
+    global _last_emit_t
+    if not HEADLESS_MODE: return
+    now = time.time()
+    if now - _last_emit_t < 0.5: return
+    _last_emit_t = now
+    _bands = ['delta', 'theta', 'alpha', 'beta', 'gamma']
+    try:
+        if eeg_processing_mode == 'individual':
+            eeg = {b: sum(bands_per_channel[ch][b].get('signed_env', 0.0) for ch in EEG_CHANNELS) / len(EEG_CHANNELS)
+                   for b in _bands}
+        else:
+            eeg = {b: bands[b].get('signed_env', 0.0) for b in _bands}
+        state = {
+            **eeg,
+            'bpm':   float(ppg.get('bpm', 0.0) or 0.0),
+            'acc_x': float(acc.get('x', 0.0)),
+            'acc_y': float(acc.get('y', 0.0)),
+            'acc_z': float(acc.get('z', 0.0)),
+            'jaw':   int(jaw.get('clenched', 0)),
+            'phase': 'running' if baseline_done else 'calibrating',
+        }
+        print(f"AYANAMI_STATE:{_json.dumps(state)}", flush=True)
     except Exception:
         pass
 
@@ -670,7 +912,23 @@ def listen_shortcuts():
         while threads_active:
             try:
                 ch = sys.stdin.read(1)
-                if ch == '\x02':  # Ctrl+B
+                if replay_active and ch in ('p', ']', '[', 'i', 'o', 'l', 'c'):
+                    global replay_paused
+                    if ch == 'p':
+                        replay_paused = not replay_paused
+                    elif ch == ']':
+                        replay_commands.append(('seek', 15))
+                    elif ch == '[':
+                        replay_commands.append(('seek', -15))
+                    elif ch == 'i':
+                        replay_commands.append(('loop_in', None))
+                    elif ch == 'o':
+                        replay_commands.append(('loop_out', None))
+                    elif ch == 'l':
+                        replay_commands.append(('toggle_loop', None))
+                    elif ch == 'c':
+                        replay_commands.append(('clear_loop', None))
+                elif ch == '\x02':  # Ctrl+B
                     print("\n✋ Ctrl+B detectado: iniciando recalibración...")
                     trigger_recalibration()
                 elif ch == '\x04':  # Ctrl+D
@@ -876,9 +1134,12 @@ def safe_print(*args, **kwargs):
     except Exception:
         pass
 
-def refresh(text): 
+def refresh(text):
     global PREV_LEN, show_realtime_data
     if not show_realtime_data:
+        return
+    if HEADLESS_MODE:
+        print(f'AYANAMI_STATUS:{text}', flush=True)
         return
     pad=text.ljust(PREV_LEN)
     try:
@@ -1204,6 +1465,9 @@ def process_eeg_average():
                 # Realtime → biomechanics.cl/live
                 if publisher:
                     publisher.update_bands(*osc_band_values_signed)
+                # Ableton → una señal por banda
+                for _i, _band in enumerate(['delta','theta','alpha','beta','gamma']):
+                    send_ableton(_band, osc_band_values_signed[_i])
             # Enviar raw RMS con 3 decimales
             if len(osc_band_values_raw)==5:
                 raw_3 = [round(x,3) if (isinstance(x,(int,float)) and not math.isnan(x)) else float('nan') for x in osc_band_values_raw]
@@ -1444,6 +1708,9 @@ def muse_acc(_, x, y, z):
                 dy=deviations.get('y', 0.0),
                 dz=deviations.get('z', 0.0),
             )
+        send_ableton('acc_x', deviations.get('x', 0.0))
+        send_ableton('acc_y', deviations.get('y', 0.0))
+        send_ableton('acc_z', deviations.get('z', 0.0))
         # Nota: refresh() no se llama desde handlers OSC para evitar threading issues
 
 
@@ -1512,7 +1779,8 @@ def muse_ppg(_, *args):
         # Realtime → biomechanics.cl/live
         if publisher:
             publisher.update_bpm(float(bpm))
-        
+        send_ableton('bpm', float(bpm))
+
         if baseline_done and debug_mode:
             print(f"[PPG] Amp: {std_val:.0f} → BPM: {bpm:.1f}")
         
@@ -1568,7 +1836,7 @@ def muse_jaw(_, jaw_clenched):
     # Realtime → biomechanics.cl/live (solo cuando hay clench activo)
     if publisher and int(jaw_clenched):
         publisher.send_event('jaw_clench')
-    
+    send_ableton('jaw', int(jaw_clenched))
     # Nota: refresh() no se llama desde handlers OSC para evitar threading issues
 
 
@@ -1588,6 +1856,7 @@ def muse_blink(_, blink_detected):
     # Realtime → biomechanics.cl/live (solo cuando hay blink activo)
     if publisher and int(blink_detected):
         publisher.send_event('blink')
+    send_ableton('blink', int(blink_detected))
 
 
 CSV = re.compile(r"([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)")
@@ -1614,6 +1883,61 @@ def parse_serial(line: bytes):
     if use_eeg and not baseline_done: pass
     elif not (baseline_done and bio_done and dist_done): refresh(line_pre())
     else: refresh(line_post())
+
+# --- MQTT Planta (Shiftr.io → plant1) -------------------------------------------
+# El ESP32 publica en topic "planta/humedad" cada 10 min (0-100).
+# Este hilo suscribe y alimenta el pipeline plant1 existente.
+MQTT_PLANT_ENABLED = True
+MQTT_BROKER   = "biomechanics-home.cloud.shiftr.io"
+MQTT_PORT_CFG = 1883
+MQTT_USERNAME = "biomechanics-home"
+MQTT_PASSWORD = "du8bKKeWl3mLh3pZ"
+MQTT_TOPIC_PLANT = "planta/humedad"
+
+def mqtt_plant_loop():
+    """Suscribe a Shiftr y alimenta plant1. Reconnecta automáticamente."""
+    global use_plant1
+    try:
+        import paho.mqtt.client as mqtt_client
+    except ImportError:
+        print("⚠️  paho-mqtt no instalado: pip install paho-mqtt")
+        return
+
+    def on_connect(client, userdata, flags, rc):
+        if rc == 0:
+            client.subscribe(MQTT_TOPIC_PLANT)
+            print(f"🌱 MQTT planta conectado → suscrito a '{MQTT_TOPIC_PLANT}'")
+        else:
+            print(f"⚠️  MQTT planta error conexión rc={rc}")
+
+    def on_message(client, userdata, msg):
+        try:
+            val = float(msg.payload.decode().strip())
+            val = max(0.0, min(100.0, val))
+            update_bio('plant1', val)
+            send_ableton('plant1', val / 100.0)  # normalizado 0-1 para Ableton
+            if debug_mode:
+                print(f"[MQTT plant] {MQTT_TOPIC_PLANT}: {val:.1f}%")
+        except Exception as e:
+            if debug_mode:
+                print(f"[MQTT plant] parse error: {e}")
+
+    while threads_active:
+        try:
+            c = mqtt_client.Client(client_id="ayanami-plant-sub")
+            c.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+            c.on_connect = on_connect
+            c.on_message = on_message
+            c.connect(MQTT_BROKER, MQTT_PORT_CFG, keepalive=60)
+            c.loop_start()
+            while threads_active:
+                time.sleep(5)
+            c.loop_stop()
+            break
+        except Exception as e:
+            print(f"⚠️  MQTT planta reconectando en 30s: {e}")
+            time.sleep(30)
+# ---------------------------------------------------------------------------------
 
 def update_bio(k, x): # ... (igual que v19) ...
     if is_simulation: return
@@ -1951,6 +2275,11 @@ def simulation_loop():
             send_proc("/py/bands_env", osc_env, force=True)
             send_proc("/py/bands_raw", osc_raw, force=True)
             send_proc("/py/acc", osc_acc, force=True)
+            for _i, _band in enumerate(['delta','theta','alpha','beta','gamma']):
+                send_ableton(_band, osc_signed[_i])
+            send_ableton('acc_x', accX)
+            send_ableton('acc_y', accY)
+            send_ableton('acc_z', accZ)
             
             # Si modo multicanal, enviar también por canal
             if eeg_processing_mode == 'individual':
@@ -1970,9 +2299,229 @@ def simulation_loop():
                     send_proc(f"/py/{ch_lower}/bands_raw", [round(x*1.5, 3) for x in ch_env], force=True)
             # 6. Imprimir estado
             refresh(line_post())
+            _emit_state()
             # 7. Incrementar tiempo y esperar
             t_sim += PERIOD; time_spent = time.time() - row_start_time; time.sleep(max(0, PERIOD - time_spent))
         except Exception as e: print(f"\n!!! Error en simulation_loop: {e}"); time.sleep(1)
+# ---------------------------
+
+def _parse_baseline_metadata(lines):
+    """Extrae mu/sigma por banda de los comentarios '# DELTA: μ=... σ=...' que escribe DataRecorder."""
+    stats = {}
+    pat = re.compile(r'#\s*(DELTA|THETA|ALPHA|BETA|GAMMA):\s*μ=([\d.\-]+)\s*σ=([\d.\-]+)')
+    for line in lines:
+        m = pat.search(line)
+        if m:
+            stats[m.group(1).lower()] = (float(m.group(2)), float(m.group(3)))
+    return stats
+
+def _extract_row_times(rows):
+    """Segundos transcurridos por fila, relativo a la primera. Soporta 'time_sec' (formato viejo)
+    o 'TimeStamp'/'timestamp' ISO (formato actual)."""
+    from datetime import datetime as _dt
+    if not rows:
+        return []
+    if 'time_sec' in rows[0]:
+        try:
+            t0 = float(rows[0]['time_sec'])
+            return [float(r['time_sec']) - t0 for r in rows]
+        except (ValueError, TypeError):
+            pass
+    ts_field = 'TimeStamp' if 'TimeStamp' in rows[0] else ('timestamp' if 'timestamp' in rows[0] else None)
+    if ts_field is None:
+        return [float(i) for i in range(len(rows))]
+
+    def _ts(value):
+        value = (value or '').strip()
+        for fmt in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%dT%H:%M:%S.%f'):
+            try:
+                return _dt.strptime(value, fmt)
+            except ValueError:
+                continue
+        return None
+
+    parsed = [_ts(r.get(ts_field)) for r in rows]
+    t0 = next((p for p in parsed if p), None)
+    if t0 is None:
+        return [float(i) for i in range(len(rows))]
+    last_valid = 0.0
+    out = []
+    for p in parsed:
+        if p is not None:
+            last_valid = (p - t0).total_seconds()
+        out.append(last_valid)
+    return out
+
+def session_replay_loop():
+    """Reproduce una sesión grabada (CSV de DataRecorder) enviando a Ableton/TouchDesigner
+    las mismas señales que enviaría el flujo en vivo, respetando el timing original.
+    No usa Muse/OSC de entrada — la 'fuente' es el CSV elegido en el menú.
+    Controles de teclado (ver listen_shortcuts): p=play/pausa, [ ]=retroceder/avanzar 15s,
+    i/o=marcar loop-in/loop-out en la posición actual, l=activar/desactivar loop, c=borrar loop."""
+    global replay_active, replay_paused, replay_loop_in, replay_loop_out, replay_loop_enabled
+
+    import csv as _csv
+
+    path = session_replay_file
+    if not path or not os.path.exists(path):
+        print(f"❌ Archivo de sesión no encontrado: {path}")
+        return
+
+    with open(path, newline='', encoding='utf-8') as f:
+        raw_lines = f.readlines()
+
+    baseline_stats = _parse_baseline_metadata(raw_lines)
+    header = raw_lines[0] if raw_lines else ''
+    data_lines = [l for l in raw_lines[1:] if l.strip() and not l.lstrip().startswith('#')]
+    rows = list(_csv.DictReader([header] + data_lines))
+
+    if not rows:
+        print("❌ Sesión sin datos reproducibles")
+        return
+    if not baseline_stats:
+        print("⚠️  Sesión sin metadata de baseline — las bandas EEG se enviarán en 0, solo ACC/BPM tendrán datos")
+
+    t_sec = _extract_row_times(rows)
+    total_duration = t_sec[-1] if t_sec else 0.0
+
+    bands_order = ['delta', 'theta', 'alpha', 'beta', 'gamma']
+    electrodes = ['TP9', 'AF7', 'AF8', 'TP10']
+    env_state = {b: 0.0 for b in bands_order}
+
+    replay_active = True
+    replay_paused = False
+    replay_loop_in = None
+    replay_loop_out = None
+    replay_loop_enabled = False
+    replay_commands.clear()
+
+    print(f"\n🎬 Reproduciendo sesión: {os.path.basename(path)} ({len(rows)} muestras, {session_replay_speed}x)")
+    print(f"    → Ableton: OSC 127.0.0.1:{ABLETON_PORT} (rutas /ayanami/*)  |  → TouchDesigner: OSC 127.0.0.1:{PROC_PORT}")
+    print("    p=play/pausa   [ / ]=retroceder/avanzar 15s   i/o=marcar inicio/fin de loop   l=activar loop   c=borrar loop   Ctrl+Q=salir\n")
+
+    def index_at_time(target_sec):
+        target_sec = max(0.0, min(total_duration, target_sec))
+        best = 0
+        for k, t in enumerate(t_sec):
+            if t <= target_sec:
+                best = k
+            else:
+                break
+        return best
+
+    def print_progress(i):
+        pct = int((t_sec[i] / total_duration) * 100) if total_duration > 0 else 0
+        bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+        state = "⏸ PAUSA" if replay_paused else "▶ PLAY "
+        loop_str = ""
+        if replay_loop_in is not None and replay_loop_out is not None:
+            estado_loop = "ON" if replay_loop_enabled else "off"
+            loop_str = f" | loop {_format_duration(replay_loop_in)}-{_format_duration(replay_loop_out)} [{estado_loop}]"
+        sys.stdout.write(f"\r[{bar}] {pct:3d}% | {_format_duration(t_sec[i])}/{_format_duration(total_duration)} | {state}{loop_str}   ")
+        sys.stdout.flush()
+
+    def send_row(idx):
+        row = rows[idx]
+        osc_env, osc_signed = [], []
+        for band in bands_order:
+            vals = []
+            for e in electrodes:
+                raw = row.get(f'{band.capitalize()}_{e}', '')
+                if raw not in (None, ''):
+                    try:
+                        vals.append(float(raw))
+                    except ValueError:
+                        pass
+            if not vals or band not in baseline_stats:
+                osc_env.append(0.0); osc_signed.append(0.0)
+                continue
+            r = sum(vals) / len(vals)
+            mu, sd = baseline_stats[band]
+            z_raw = (r - mu) / sd if sd > 1e-9 else 0.0
+            env_state[band] = ALPHA_ENV * z_raw + (1 - ALPHA_ENV) * env_state[band]
+            signed = env_state[band]
+            env = abs(signed)
+            osc_env.append(env); osc_signed.append(signed)
+            send_ableton(band, signed)
+            set_cc(band, scale(env, 0, Z_MAX))
+
+        send_proc("/py/bands_env", osc_env)
+        send_proc("/py/bands_signed_env", osc_signed)
+
+        try:
+            ax = float(row.get('Accelerometer_X') or 0.0)
+            ay = float(row.get('Accelerometer_Y') or 0.0)
+            az = float(row.get('Accelerometer_Z') or 0.0)
+            send_ableton('acc_x', ax); send_ableton('acc_y', ay); send_ableton('acc_z', az)
+            send_proc("/py/acc", [ax, ay, az])
+        except ValueError:
+            pass
+
+        bpm_raw = row.get('Heart_Rate')
+        if bpm_raw:
+            try:
+                send_ableton('bpm', float(bpm_raw))
+            except ValueError:
+                pass
+
+        _emit_state()
+
+    i = 0
+    try:
+        while i < len(rows) and threads_active:
+            while replay_commands:
+                cmd, arg = replay_commands.pop(0)
+                if cmd == 'seek':
+                    i = index_at_time(t_sec[i] + arg)
+                elif cmd == 'loop_in':
+                    replay_loop_in = t_sec[i]
+                    print(f"\n🔁 Loop-in marcado en {_format_duration(replay_loop_in)}")
+                elif cmd == 'loop_out':
+                    replay_loop_out = t_sec[i]
+                    print(f"\n🔁 Loop-out marcado en {_format_duration(replay_loop_out)}")
+                elif cmd == 'toggle_loop':
+                    if replay_loop_in is not None and replay_loop_out is not None and replay_loop_out > replay_loop_in:
+                        replay_loop_enabled = not replay_loop_enabled
+                        print(f"\n🔁 Loop {'activado' if replay_loop_enabled else 'desactivado'}")
+                    else:
+                        print("\n⚠️  Marcá inicio (i) y fin (o) de loop primero")
+                elif cmd == 'clear_loop':
+                    replay_loop_in = replay_loop_out = None
+                    replay_loop_enabled = False
+                    print("\n🔁 Loop borrado")
+
+            print_progress(i)
+
+            if replay_paused:
+                time.sleep(0.1)
+                continue
+
+            send_row(i)
+
+            advance = True
+            if i + 1 < len(rows):
+                wait = (t_sec[i + 1] - t_sec[i]) / session_replay_speed
+                waited = 0.0
+                while waited < wait:
+                    if replay_commands or replay_paused:
+                        advance = False
+                        break
+                    step = min(0.05, wait - waited)
+                    time.sleep(step)
+                    waited += step
+
+            if advance:
+                i += 1
+                current_t = t_sec[i] if i < len(rows) else total_duration
+                if replay_loop_enabled and replay_loop_out is not None and current_t > replay_loop_out:
+                    i = index_at_time(replay_loop_in)
+
+    except KeyboardInterrupt:
+        print("\n⏸️  Reproducción detenida por el usuario")
+    finally:
+        replay_active = False
+
+    print("\n✓ Reproducción completa")
 # ---------------------------
 
 # --- Logs, Servidor OSC, Timers ---
@@ -2036,6 +2585,11 @@ if any(sig in MIDI_OUT and not MIDI_OUT[sig].name.startswith("fake_") for sig in
 else: print("⚠️ No MIDI activo.")
 if not is_simulation and any((use_myo, use_plant1, use_plant2, use_temp_hum, use_dist)): serial_thread = threading.Thread(target=serial_loop, daemon=True); serial_thread.start()
 elif not is_simulation: print("⚠️ No Arduino activo.")
+# MQTT plant subscriber — siempre activo (independiente de modo EEG)
+if MQTT_PLANT_ENABLED:
+    use_plant1 = True  # activar pipeline plant1
+    mqtt_plant_thread = threading.Thread(target=mqtt_plant_loop, daemon=True)
+    mqtt_plant_thread.start()
 
 # Iniciar listener de atajos (Ctrl+B)
 listener_thread = threading.Thread(target=listen_shortcuts, daemon=True)
@@ -2066,11 +2620,15 @@ try:
         print("y permitirá el sistema ajustarse a TI.")
         print("="*60 + "\n")
     
-    input("Presiona Enter para iniciar bucle principal...")
+    if not HEADLESS_MODE:
+        input("Presiona Enter para iniciar bucle principal...")
 
     if is_simulation:
         print("Entrando a simulation_loop...")
         simulation_loop()
+    elif session_replay_file:
+        print("Entrando a session_replay_loop...")
+        session_replay_loop()
     elif muse_selected:
         print("Iniciando servidor OSC...")
         print(f"[OSC] Escuchando en 0.0.0.0:{OSC_PORT}")
@@ -2147,6 +2705,8 @@ try:
                 if data_recorder and baseline_done:
                     elapsed = time.time() - baseline_time
                     data_recorder.write_data(elapsed)
+
+                _emit_state()
                     
             except KeyboardInterrupt:
                 safe_print("\n\n✋ Ctrl+C detectado. Cerrando...")
@@ -2188,7 +2748,8 @@ finally:
     if 'data_recorder' in locals() and data_recorder is not None:
         data_recorder.close()
         # Auto-upload al portal si estamos en Modo Meditación o save_data estaba activado
-        if save_data and data_recorder.filename:
+        # Nunca subir sesiones simuladas o reproducidas desde un CSV viejo (no son datos reales)
+        if save_data and data_recorder.filename and not is_simulation and not session_replay_file:
             upload_session_to_website(data_recorder.filename)
     
     time.sleep(0.1)
